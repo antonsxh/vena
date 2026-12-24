@@ -23,10 +23,13 @@ trap finish EXIT
 "$PG_BIN/createdb" -h 127.0.0.1 -p "$pg_port" -U mas mas
 
 # Tokens are only ever revoked over HTTPS, so the accounts need a certificate, and vena has to trust it.
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=vena-test-ca -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=vena-test-ca \
+    -addext keyUsage=critical,keyCertSign,cRLSign -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$work/tls.key" -out "$work/tls.csr" 2>/dev/null
 openssl x509 -req -in "$work/tls.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 2 \
-    -extfile <(echo "subjectAltName=DNS:localhost") -out "$work/tls.pem" 2>/dev/null
+    -extfile <(printf '%s\n' subjectAltName=DNS:localhost subjectKeyIdentifier=hash authorityKeyIdentifier=keyid) -out "$work/tls.pem" 2>/dev/null
+# Python from 3.13 on is as strict as this.
+openssl verify -x509_strict -CAfile "$work/ca.pem" "$work/tls.pem" >"$work/tls.log"
 export SSL_CERT_FILE=$work/ca.pem
 
 "$MAS/mas-cli" config generate >"$work/mas.yaml" 2>"$work/mas-setup.log"
