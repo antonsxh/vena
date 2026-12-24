@@ -421,7 +421,7 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
                 "org.matrix.msc3381.poll.end": {},
                 "org.matrix.msc1767.text": "The poll has ended.",
             });
-            send_raw(&room, "org.matrix.msc3381.poll.end", content, args.txn()?).await?;
+            send_raw(s, &room, "org.matrix.msc3381.poll.end", content, args.txn()?).await?;
             Ok(json!({ "room_id": room.room_id(), "event_id": id, "ended": true, "poll": poll }))
         }
         "sign_out" => sign_out(s, &args).await,
@@ -832,11 +832,16 @@ async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
 }
 
 pub async fn send_raw(
+    s: &Session,
     room: &Room,
     kind: &str,
     content: Value,
     txn: OwnedTransactionId,
 ) -> Result<OwnedEventId, OpError> {
+    // Reactions are never encrypted.
+    if kind != "m.reaction" {
+        s.before_sending(room).await;
+    }
     Ok(room.send_raw(kind, content).with_transaction_id(&txn).await?.response.event_id)
 }
 
@@ -868,7 +873,7 @@ async fn ask_poll(s: &Session, args: &Args<'_>) -> OpResult {
         },
         "org.matrix.msc1767.text": text,
     });
-    let id = send_raw(&room, "org.matrix.msc3381.poll.start", content, args.txn()?).await?;
+    let id = send_raw(s, &room, "org.matrix.msc3381.poll.start", content, args.txn()?).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": id }))
 }
 
@@ -943,7 +948,7 @@ async fn vote(s: &Session, args: &Args<'_>) -> OpResult {
         "m.relates_to": { "rel_type": "m.reference", "event_id": id },
         "org.matrix.msc3381.poll.response": { "answers": chosen },
     });
-    send_raw(&room, "org.matrix.msc3381.poll.response", content, args.txn()?).await?;
+    send_raw(s, &room, "org.matrix.msc3381.poll.response", content, args.txn()?).await?;
     let poll = results(&room, &start, &s.me, args.policy).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": id, "poll": poll }))
 }
@@ -1422,6 +1427,7 @@ async fn send(s: &Session, args: &Args<'_>) -> OpResult {
     if !mentioned.is_empty() {
         content = content.add_mentions(Mentions::with_user_ids(mentioned));
     }
+    s.before_sending(&room).await;
     let sent = room.send(content).with_transaction_id(txn.clone()).await?;
     Ok(json!({
         "room_id": room.room_id(), "event_id": sent.response.event_id, "txn_id": txn,
@@ -1441,6 +1447,7 @@ async fn edit(s: &Session, args: &Args<'_>) -> OpResult {
         .make_edit_event(&target, EditedContent::RoomMessage(content.into()))
         .await
         .map_err(|e| OpError::new("forbidden", crate::error::chain(&e)))?;
+    s.before_sending(&room).await;
     let sent = room.send(content).with_transaction_id(args.txn()?).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": sent.response.event_id, "edited": target }))
 }
@@ -1451,7 +1458,7 @@ async fn react(s: &Session, args: &Args<'_>) -> OpResult {
     let key = args.need("key")?.to_owned();
     if args.flag("custom") {
         let content = packs::reaction(s, &room, args, &target).await?;
-        let id = send_raw(&room, "m.reaction", content, args.txn()?).await?;
+        let id = send_raw(s, &room, "m.reaction", content, args.txn()?).await?;
         return Ok(json!({ "room_id": room.room_id(), "event_id": id, "target": target }));
     }
     let content = ReactionEventContent::new(Annotation::new(target.clone(), key));
@@ -1495,6 +1502,7 @@ async fn send_file(s: &Session, args: &Args<'_>) -> OpResult {
     if !mentioned.is_empty() {
         config = config.mentions(Some(Mentions::with_user_ids(mentioned)));
     }
+    s.before_sending(&room).await;
     let sent = room.send_attachment(name.clone(), &mime, data, config).await?;
     Ok(json!({
         "room_id": room.room_id(), "event_id": sent.event_id, "filename": name,

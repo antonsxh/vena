@@ -5,7 +5,7 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import html, http.client, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
+import html, http.client, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -200,6 +200,35 @@ def test_conversation(a, b, room):
     assert bodies(b, room)[-2:] == ["piped\ntext", "in thread"]
     assert [m["body"] for m in b.ok("messages", room, "--thread", first["event_id"])["messages"]] == ["hello again", "in thread"]
     b.fails("forbidden", 5, "edit", room, first["event_id"], "not mine")
+
+
+def test_first_message(a, b, room):
+    """Someone without any device for encryption does not hold up a new device's first message."""
+    def ask(path, body, token=None):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = urllib.request.Request(f"{SERVER}/_matrix/client/v3/{path}", json.dumps(body).encode(), headers)
+        with urllib.request.urlopen(request, timeout=20) as answer:
+            return json.load(answer)
+
+    try:
+        ghost = ask("login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "ghost"}, "password": "pw"})
+    except urllib.error.HTTPError:
+        raise Skip("there is no user `ghost` with the password `pw`")
+    haunted = a.ok("create", "--name", "haunted", "--invite", ghost["user_id"])["room_id"]
+    ask(f"join/{urllib.parse.quote(haunted)}", {}, ghost["access_token"])
+    # The first sync brings the people of the last 20 events; the ghost has to be found out about later.
+    for n in range(25):
+        a.in_the_clear(haunted, {"msgtype": "m.text", "body": f"{n}"})
+    late = Account("late", U1, P1)
+    late.login()
+    try:
+        late.ok("key-sharing", "all")
+        began = time.time()
+        assert late.ok("send", haunted, "boo")["encrypted"]
+        # The SDK gives up waiting for the ghost's devices after five seconds.
+        assert time.time() - began < 4.5, time.time() - began
+    finally:
+        late.ok("logout")
 
 
 def test_sending_twice(a, b, room):

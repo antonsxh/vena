@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::StreamExt;
 use matrix_sdk::{
-    AuthSession, Client, Room, SqliteStoreConfig,
+    AuthSession, Client, Room, RoomState, SqliteStoreConfig,
     authentication::{
         matrix::MatrixSession,
         oauth::{
@@ -46,7 +46,7 @@ use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{Notify, broadcast, watch},
     time::{sleep, timeout},
 };
 
@@ -124,6 +124,8 @@ pub struct Session {
     pub flows: Flows,
     activity: Activity,
     sync: watch::Receiver<Sync>,
+    /// Ends the wait of the sync, see `Source::next`.
+    hurry: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -383,9 +385,16 @@ impl Session {
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
         let flows = Flows::new(&client, events.clone());
-        let task =
-            tokio::spawn(keep_synced(client.clone(), me.clone(), activity.clone(), state, events));
-        Arc::new(Self { client, me, share_with_all, flows, activity, sync, task })
+        let hurry = Arc::new(Notify::new());
+        let task = tokio::spawn(keep_synced(
+            client.clone(),
+            me.clone(),
+            activity.clone(),
+            state,
+            events,
+            hurry.clone(),
+        ));
+        Arc::new(Self { client, me, share_with_all, flows, activity, sync, hurry, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -405,6 +414,19 @@ impl Session {
             },
             Ok(Err(_)) => Err(OpError::closing()),
             Err(_) => Err(OpError::new("timeout", "the first sync has not finished yet")),
+        }
+    }
+
+    /// To be called before something is sent to `room`. The first message into an encrypted room
+    /// waits until the devices of its members are known. The SDK asks for them, but for a member
+    /// without any it goes on waiting for a question that only the next round of the sync sends,
+    /// and gives up after five seconds. So the sync starts its next round now.
+    pub async fn before_sending(&self, room: &Room) {
+        let first = room.state() == RoomState::Joined && !room.are_members_synced();
+        if first && room.encryption_state().is_encrypted() {
+            // What goes wrong here goes wrong again when sending, which reports it.
+            let _ = room.sync_members().await;
+            self.hurry.notify_one();
         }
     }
 
@@ -595,11 +617,13 @@ impl Source {
         Ok(Self::Sliding { sync: Box::new(sync), updates, all })
     }
 
-    /// One round: what changed, and whether everything is there now.
+    /// One round: what changed, and whether everything is there now. `hurry` replaces a request
+    /// that waits for news by a new one, which first sends what the encryption has to ask or tell.
     async fn next(
         &mut self,
         client: &Client,
         first: bool,
+        hurry: &Notify,
     ) -> Result<(Vec<RoomUpdates>, bool), OpError> {
         match self {
             Self::Classic => {
@@ -610,11 +634,32 @@ impl Source {
                 Ok((vec![client.sync_once(settings).await?.rooms], true))
             }
             Self::Sliding { sync, updates, all } => {
+                let mut changed = Vec::new();
                 {
                     let mut rounds = std::pin::pin!(sync.sync());
-                    rounds.next().await.ok_or_else(OpError::closing)??;
+                    let mut replaced = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            round = rounds.next() => {
+                                round.ok_or_else(OpError::closing)??;
+                                break;
+                            }
+                            // The answer to the replaced request, if it was there already: the SDK
+                            // finishes taking it in. It must not wait for the end of this round.
+                            Ok(update) = updates.recv(), if replaced => {
+                                changed.push(update);
+                                break;
+                            }
+                            // Without an answer nothing is lost: the new request asks from the
+                            // same position on.
+                            _ = hurry.notified() => {
+                                rounds.set(sync.sync());
+                                replaced = true;
+                            }
+                        }
+                    }
                 }
-                let mut changed = Vec::new();
                 loop {
                     match updates.try_recv() {
                         Ok(update) => changed.push(update),
@@ -634,6 +679,7 @@ async fn keep_synced(
     activity: Activity,
     state: watch::Sender<Sync>,
     events: broadcast::Sender<Arc<Value>>,
+    hurry: Arc<Notify>,
 ) {
     client.encryption().wait_for_e2ee_initialization_tasks().await;
     // On a new device the first sync brings old messages, which are history rather than news.
@@ -650,7 +696,7 @@ async fn keep_synced(
         }
     };
     loop {
-        match source.next(&client, first).await {
+        match source.next(&client, first, &hurry).await {
             Ok((changed, complete)) => {
                 for rooms in &changed {
                     activity.note(&client, rooms).await;

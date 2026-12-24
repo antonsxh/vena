@@ -360,7 +360,7 @@ async fn send_sticker(s: &Session, args: &Args<'_>) -> OpResult {
     if let Some(relation) = relates_to(args.event("reply_to")?, args.event("thread")?) {
         content["m.relates_to"] = relation;
     }
-    let id = send_raw(&room, "m.sticker", content, args.txn()?).await?;
+    let id = send_raw(s, &room, "m.sticker", content, args.txn()?).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": id, "sticker": image.shortcode }))
 }
 
