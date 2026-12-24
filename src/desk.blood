@@ -10,10 +10,10 @@ pub struct Desk {
 /// Pictures are numbered from here on for each account, because they all go to one terminal.
 const PICTURE_NUMBERS: u32 = 100_000
 
-pub fn Desk.new(names: Vec<str>, now: Now) -> Desk {
+pub fn Desk.new(names: Vec<str>, now: Now, lang: Lang = .En) -> Desk {
     let d = Desk { chats: [] }
     for i in 0..names.len() {
-        let c = Chat.new(now)
+        let c = Chat.new(now, lang)
         // One account alone needs no name.
         if names.len() > 1 { c.account = names[i].clone() }
         c.shown = i == 0
@@ -70,7 +70,7 @@ priv fn Desk.find(mut d: Desk, name: str) {
         }
         names.push(d.chats[i].account.clone())
     }
-    d.chats[d.at].warn("There is no account $name here, only ${std.text.join(names, ", ")}")
+    d.chats[d.at].warn(w("There is no account $name here, only ${std.text.join(names, ", ")}", "Hier gibt es kein Konto $name, nur ${std.text.join(names, ", ")}"))
 }
 
 /// Tells the account on screen what goes on in the others.
@@ -80,7 +80,7 @@ priv fn Desk.sum_up(mut d: Desk) {
         if i == d.at { continue }
         let unread: u64 = 0
         for r in d.chats[i].all { unread += r.unread }
-        let asks = if d.chats[i].verifying is .Some(_) { " wants you" } else if unread > 0 { " $unread" } else { "" }
+        let asks = if d.chats[i].verifying is .Some(_) { w(" wants you", " braucht dich").of(d.chats[i].lang) } else if unread > 0 { " $unread" } else { "" }
         parts.push("${d.chats[i].account}$asks")
     }
     d.chats[d.at].others = std.text.join(parts, ", ")

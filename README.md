@@ -153,6 +153,7 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 - **Stickers and custom emoji:** stickers are shown as pictures. `/sticker` lists those you can send, and Ctrl-G puts a custom emoji into your text or reaction; type to search in either.
 - **Polls:** `/poll Lunch? | Soup | Salad` asks, and digits vote.
 - **Notifications** follow your account's push rules and go to the terminal, which passes them to the desktop if it can and rings its bell if not. `--no-notify` turns them off.
+- **German** is spoken where the locale is German; `--lang en` or `--lang de` decides otherwise. Details of an error and names that Vena makes up for rooms without one stay English, and so does everything outside the TUI.
 - `/help` lists the commands, among them `/verify`, `/devices`, `/profile` and `/ban`.
 
 ## Verifying devices
@@ -225,6 +226,7 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and fu
 |---|---|
 | `src/spec.blood` | The operations. Command line, help, `schema` and MCP tools are all read from here |
 | `src/main.blood`, `src/mcp.blood`, `src/tui.blood` | The three ways in |
+| `src/words.blood`, `src/shown.blood` | The two languages, and messages in words |
 | `src/accounts.blood`, `src/desk.blood` | Several accounts, and how the TUI holds them |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
 | `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |

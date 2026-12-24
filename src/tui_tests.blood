@@ -357,6 +357,12 @@ test "help and lists close with Esc" {
     let _ = c.input.insert("/help")
     c.submit_input()
     assert screen(mut c, 90, 40).contains("Shift-Tab")
+    // On a small screen the end is reached by scrolling, and no further.
+    assert !screen(mut c, 90, 14).contains("starts with a slash")
+    for _ in 0..9 { key(mut c, terminal.KEY_PAGE_DOWN) }
+    assert screen(mut c, 90, 14).contains("starts with a slash")
+    key(mut c, terminal.KEY_PAGE_UP)
+    assert !screen(mut c, 90, 14).contains("starts with a slash")
     key(mut c, terminal.KEY_ESCAPE)
     assert screen(mut c, 90, 40).contains("one")
 }
@@ -602,4 +608,23 @@ test "a sticker is shown as a picture" {
     let _ = asked(mut c)
     assert screen(mut c, 90, 20).contains("[sticker: a cat]")
     assert asked(mut c) == ["preview"]
+}
+
+test "in German the screen, the notices and the errors are German" {
+    let c = Chat.new(Now { ms: 0, zone_s: 0 }, .De)
+    assert screen(mut c, 90, 12).contains("Wird synchronisiert")
+    reply(mut c, "rooms", "", ROOMS)
+    assert screen(mut c, 90, 12).contains("wählen einen Raum")
+    c.open_room(0)
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"x\",\"edited\":true,${DOUBT.replace("CODE", "unsigned_device")}}]}")
+    let text = screen(mut c, 100, 20)
+    assert text.contains("NICHT VERIFIZIERT: Von einem Gerät") && text.contains("x (geändert)")
+    assert text.contains("Nachricht, oder /help") && text.contains("Eingabe sendet")
+    c.on_event_json(r#"{"type":"reply","tag":{"op":"send","room":"!a"},"reply":{"ok":false,"error":{"code":"rate_limited","message":"slow down"}}}"#)
+    assert c.status == "Zu viele Anfragen, versuche es später noch einmal (slow down)"
+    // Coming back from an outage clears its message, in any language.
+    c.on_event_json(r#"{"type":"sync_error","error":{"code":"network","message":"gone"}}"#)
+    assert c.failed && c.status.starts_with("Offline: Keine Verbindung")
+    c.on_event_json("{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$2", "two")}}")
+    assert !c.failed
 }

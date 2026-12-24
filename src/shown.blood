@@ -1,0 +1,114 @@
+/// Messages, polls and devices in words, for the terminal client and for `--human` output, which
+/// is always English.
+namespace vena
+
+/// What a message says, with files and unreadable messages described.
+pub fn body_of(m: std.json.Cursor, lang: Lang = .En) -> str {
+    let kind = text_at(m, "type")
+    if kind == "undecryptable" {
+        if text_at(m, "withheld") == "device_not_verified" {
+            return w("[not readable here: the sender writes only to verified devices. See vena recover and vena verify]", "[hier nicht lesbar: Wer das geschrieben hat, schreibt nur an verifizierte Geräte. Siehe vena recover und vena verify]").of(lang)
+        }
+        return w("[cannot be decrypted yet]", "[noch nicht entschlüsselbar]").of(lang)
+    }
+    let body = text_at(m, "body")
+    let media = m.get_field("media") ?? .None
+    if media is .Some(file) {
+        let name = text_at(file, "filename")
+        let what = kind_words(kind).of(lang)
+        return if body == name || body.is_empty() { "[$what: $name]" } else { "[$what: $name] $body" }
+    }
+    let poll = m.get_field("poll") ?? .None
+    if poll is .Some(p) { return poll_text(body, p, lang) }
+    if kind == "emote" { "* $body" } else { body }
+}
+
+priv fn kind_words(kind: str) -> Words {
+    if kind == "image" { return w("image", "Bild") }
+    if kind == "file" { return w("file", "Datei") }
+    if kind == "audio" { return w("audio", "Audio") }
+    if kind == "video" { return w("video", "Video") }
+    if kind == "sticker" { return w("sticker", "Sticker") }
+    // Whatever else a client sends is called what the client calls it.
+    w(kind, kind)
+}
+
+/// The stable word for a doubt about the sender, or nothing.
+pub fn doubt_code(m: std.json.Cursor) -> str {
+    let doubt = m.get_field("unverified") ?? .None
+    if doubt is .Some(d) { text_at(d, "code") } else { "" }
+}
+
+/// Why the sender of a message is in doubt, or nothing.
+pub fn doubt_of(m: std.json.Cursor, lang: Lang = .En) -> str {
+    let code = doubt_code(m)
+    if code.is_empty() { return "" }
+    // In English the bridge has said it already.
+    if lang == .En { return text_at(cursor(raw_at(m, "unverified")), "warning") }
+    doubt_words(code).of(lang)
+}
+
+pub fn doubt_words(code: str) -> Words {
+    if code == "identity_changed" { return w("The sender's encryption identity has changed. Someone else may be writing. Accept it with /trust only after checking with them.", "Die Verschlüsselungs-Identität hat sich geändert. Hier schreibt vielleicht jemand anderes. Nimm sie mit /trust erst an, wenn du nachgefragt hast.") }
+    if code == "unsigned_device" { return w("Sent from a device that its owner has not verified. Someone else may be writing.", "Von einem Gerät, das sein Besitzer nicht verifiziert hat. Hier schreibt vielleicht jemand anderes.") }
+    if code == "unproven" { return w("The key came from the key backup or another person, which does not prove who wrote it.", "Der Schlüssel kam aus der Sicherung oder von jemand anderem. Das beweist nicht, wer das geschrieben hat.") }
+    if code == "wrong_sender" { return w("The device that encrypted this does not belong to the sender. Do not trust it.", "Das Gerät, das dies verschlüsselt hat, gehört nicht zum Absender. Vertraue dem nicht.") }
+    if code == "not_encrypted" { return w("Sent without encryption into an encrypted room. The server could have written it.", "Unverschlüsselt in einen verschlüsselten Raum gesendet. Das könnte auch der Server geschrieben haben.") }
+    w("Sent from an unknown or deleted device. Someone else may be writing.", "Von einem unbekannten oder gelöschten Gerät. Hier schreibt vielleicht jemand anderes.")
+}
+
+/// A poll in lines: the question, then each answer with its number and votes.
+pub fn poll_text(question: str, p: std.json.Cursor, lang: Lang = .En) -> str {
+    let ended = if flag_at(p, "ended") { w(" (ended)", " (beendet)").of(lang) } else { "" }
+    let out = "${w("Poll", "Umfrage").of(lang)}: $question$ended"
+    let n: u64 = 0
+    for text in list_at(p, "answers") {
+        let a = cursor(text)
+        n += 1
+        let votes = if raw_at(a, "votes") == "null" { "" } else { "  ${number_at(a, "votes")}" }
+        let mine = if flag_at(a, "mine") { w("  (you)", "  (du)").of(lang) } else { "" }
+        out.push("\n  $n. ${text_at(a, "text")}$votes$mine")
+    }
+    out
+}
+
+pub fn device_line(d: std.json.Cursor, n: Now, lang: Lang = .En) -> str {
+    let state = if !flag_at(d, "encryption") { w("no encryption", "keine Verschlüsselung") } else if flag_at(d, "verified") { w("verified", "verifiziert") } else { w("NOT verified", "NICHT verifiziert") }
+    let seen = number_at(d, "last_seen")
+    let last = if seen > 0 { "  ${w("last seen", "zuletzt gesehen").of(lang)} ${when(seen, n.ms, n.zone_s)}" } else { "" }
+    let this = if flag_at(d, "current") { w("  (this one)", "  (dieses hier)").of(lang) } else { "" }
+    one_line("${text_at(d, "device_id")}  ${state.of(lang)}  ${text_at(d, "name")}$last$this")
+}
+
+/// `🐶 Dog  🔑 Key ...`, from a `verification` event at its `compare` step.
+pub fn emoji_line(step: std.json.Cursor, lang: Lang = .En) -> str {
+    let parts: Vec<str> = []
+    for text in list_at(step, "emoji") {
+        let e = cursor(text)
+        parts.push(one_line("${text_at(e, "symbol")} ${emoji_words(text_at(e, "name")).of(lang)}"))
+    }
+    if !parts.is_empty() { return std.text.join(parts, "   ") }
+    "${w("Numbers", "Zahlen").of(lang)}: ${one_line(raw_at(step, "numbers"))}"
+}
+
+/// The names the specification gives the emoji for comparing, so that both sides read the same.
+pub const EMOJI: Vec<(str, str)> = [
+    ("Dog", "Hund"), ("Cat", "Katze"), ("Lion", "Löwe"), ("Horse", "Pferd"), ("Unicorn", "Einhorn"),
+    ("Pig", "Schwein"), ("Elephant", "Elefant"), ("Rabbit", "Hase"), ("Panda", "Panda"), ("Rooster", "Hahn"),
+    ("Penguin", "Pinguin"), ("Turtle", "Schildkröte"), ("Fish", "Fisch"), ("Octopus", "Oktopus"), ("Butterfly", "Schmetterling"),
+    ("Flower", "Blume"), ("Tree", "Baum"), ("Cactus", "Kaktus"), ("Mushroom", "Pilz"), ("Globe", "Globus"),
+    ("Moon", "Mond"), ("Cloud", "Wolke"), ("Fire", "Feuer"), ("Banana", "Banane"), ("Apple", "Apfel"),
+    ("Strawberry", "Erdbeere"), ("Corn", "Mais"), ("Pizza", "Pizza"), ("Cake", "Kuchen"), ("Heart", "Herz"),
+    ("Smiley", "Lächeln"), ("Robot", "Roboter"), ("Hat", "Hut"), ("Glasses", "Brille"), ("Spanner", "Schraubenschlüssel"),
+    ("Santa", "Weihnachtsmann"), ("Thumbs Up", "Daumen Hoch"), ("Umbrella", "Regenschirm"), ("Hourglass", "Sanduhr"), ("Clock", "Uhr"),
+    ("Gift", "Geschenk"), ("Light Bulb", "Glühbirne"), ("Book", "Buch"), ("Pencil", "Bleistift"), ("Paperclip", "Büroklammer"),
+    ("Scissors", "Schere"), ("Lock", "Schloss"), ("Key", "Schlüssel"), ("Hammer", "Hammer"), ("Telephone", "Telefon"),
+    ("Flag", "Flagge"), ("Train", "Zug"), ("Bicycle", "Fahrrad"), ("Aeroplane", "Flugzeug"), ("Rocket", "Rakete"),
+    ("Trophy", "Pokal"), ("Ball", "Ball"), ("Guitar", "Gitarre"), ("Trumpet", "Trompete"), ("Bell", "Glocke"),
+    ("Anchor", "Anker"), ("Headphones", "Kopfhörer"), ("Folder", "Ordner"), ("Pin", "Stecknadel"),
+]
+
+priv fn emoji_words(name: str) -> Words {
+    for (en, de) in EMOJI { if en == name { return w(en, de) } }
+    w(name, name)
+}

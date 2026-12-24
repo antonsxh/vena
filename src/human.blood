@@ -29,49 +29,6 @@ pub fn now() -> Now needs { std.sys.Clock } {
     Now { ms: (t.ns / 1_000_000).to_u64(), zone_s: zone }
 }
 
-/// What a message says, with files and unreadable messages described.
-pub fn body_of(m: std.json.Cursor) -> str {
-    let kind = text_at(m, "type")
-    if kind == "undecryptable" {
-        if text_at(m, "withheld") == "device_not_verified" { return "[not readable here: the sender writes only to verified devices. See vena recover and vena verify]" }
-        return "[cannot be decrypted yet]"
-    }
-    let body = text_at(m, "body")
-    let media = m.get_field("media") ?? .None
-    if media is .Some(file) {
-        let name = text_at(file, "filename")
-        return if body == name || body.is_empty() { "[$kind: $name]" } else { "[$kind: $name] $body" }
-    }
-    let poll = m.get_field("poll") ?? .None
-    if poll is .Some(p) { return poll_text(body, p) }
-    if kind == "emote" { "* $body" } else { body }
-}
-
-/// Why the sender of a message is in doubt, or nothing.
-pub fn doubt_of(m: std.json.Cursor) -> str {
-    let doubt = m.get_field("unverified") ?? .None
-    if doubt is .Some(d) { text_at(d, "warning") } else { "" }
-}
-
-/// The stable word for that doubt, or nothing.
-pub fn doubt_code(m: std.json.Cursor) -> str {
-    let doubt = m.get_field("unverified") ?? .None
-    if doubt is .Some(d) { text_at(d, "code") } else { "" }
-}
-
-/// A poll in lines: the question, then each answer with its number and votes.
-pub fn poll_text(question: str, p: std.json.Cursor) -> str {
-    let out = "Poll: $question${if flag_at(p, "ended") { " (ended)" } else { "" }}"
-    let n: u64 = 0
-    for text in list_at(p, "answers") {
-        let a = cursor(text)
-        n += 1
-        let votes = if raw_at(a, "votes") == "null" { "" } else { "  ${number_at(a, "votes")}" }
-        out.push("\n  $n. ${text_at(a, "text")}$votes${if flag_at(a, "mine") { "  (you)" } else { "" }}")
-    }
-    out
-}
-
 pub fn message_line(m: std.json.Cursor, n: Now) -> str {
     let marks = ""
     if flag_at(m, "edited") { marks.push(" (edited)") }
@@ -102,13 +59,6 @@ pub fn room_line(r: std.json.Cursor) -> str {
     if mentions > 0 { marks.push(", $mentions mentions") }
     if !flag_at(r, "encrypted") { marks.push("  not encrypted") }
     "${one_line(text_at(r, "name"))}$marks\n    ${one_line(text_at(r, "room_id"))}\n"
-}
-
-pub fn device_line(d: std.json.Cursor, n: Now) -> str {
-    let marks = if !flag_at(d, "encryption") { "no encryption" } else if flag_at(d, "verified") { "verified" } else { "NOT verified" }
-    let seen = number_at(d, "last_seen")
-    let last = if seen > 0 { "  last seen ${when(seen, n.ms, n.zone_s)}" } else { "" }
-    one_line("${text_at(d, "device_id")}  $marks  ${text_at(d, "name")}$last${if flag_at(d, "current") { "  (this one)" } else { "" }}")
 }
 
 /// The answer of `op` for a terminal.

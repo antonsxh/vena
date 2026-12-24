@@ -124,6 +124,7 @@ MCP options:
 TUI options:
   --no-images       do not load pictures
   --no-notify       do not notify about new messages
+  --lang en|de      the language; the locale decides by default
 
 Everywhere:
   --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena)

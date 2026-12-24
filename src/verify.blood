@@ -3,12 +3,6 @@
 /// This is for people: whoever says "they match" vouches for it, so agents do not get it as a tool.
 namespace vena
 
-/// `🐶 Dog  🔑 Key ...`, from a `verification` event at its `compare` step.
-pub fn emoji_line(step: std.json.Cursor) -> str {
-    let parts = [one_line("${text_at(cursor(e), "symbol")} ${text_at(cursor(e), "name")}") for e in list_at(step, "emoji")]
-    if parts.is_empty() { "Numbers: ${one_line(raw_at(step, "numbers"))}" } else { std.text.join(parts, "   ") }
-}
-
 priv fn answer_flow(flow: str, word: str) -> Reply needs { Bridge } {
     call("verify_answer", "{\"flow\":${quote(flow)},\"answer\":${quote(word)}}", Policy {})
 }

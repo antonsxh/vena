@@ -110,9 +110,10 @@ class Mcp:
 class Screen:
     """The TUI in a pseudo-terminal, read as the bytes it writes."""
 
-    def __init__(self, account, *options):
+    def __init__(self, account, *options, locale="C"):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            os.environ["LC_ALL"] = locale
             os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", COLUMNS="100", LINES="30")
             os.execv(BIN, account.cmd("tui", *options))
         import fcntl, struct, termios
@@ -839,6 +840,25 @@ def test_tui(a, b, room):
     assert b"38;2;255;0;0" in s.seen or b"38:2::255:0:0" in s.seen, s.seen[-800:]
     assert s.quit() == 0
     assert b"\x1b[?1049l" in s.seen, "the terminal was not restored"
+
+
+def test_german(a, b, room):
+    """The terminal follows the locale unless told otherwise. What scripts read stays English."""
+    new_room(a, b, "--unencrypted")
+    a.ok("send", room, "guten Tag")
+    s = Screen(b, locale="de_AT.UTF-8")
+    s.until("wählen einen Raum")
+    s.type("\r")
+    s.until("Eingabe sendet")
+    s.type("/help\r")
+    s.until("Raum wählen")
+    assert s.quit() == 0
+    s = Screen(b, "--lang", "en", locale="de_AT.UTF-8")
+    s.until("choose a room")
+    assert s.quit() == 0
+    german = {"LC_ALL": "de_AT.UTF-8"}
+    assert "not encrypted" in b.raw("--human", "rooms", env=german).stdout
+    assert "no room" in b.fails("not_found", 4, "messages", "nowhere", env=german)["message"]
 
 
 def main():

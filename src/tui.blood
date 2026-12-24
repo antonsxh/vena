@@ -131,6 +131,8 @@ pub struct Chat {
     pub sure: bool = false
     /// Lines shown instead of messages until Esc: help, devices, a profile.
     pub panel: Vec<str> = []
+    /// How far they are scrolled down.
+    pub panel_top: u64 = 0
     pub verifying: Option<Verifying> = .None
     pub pictures: Map<str, Picture>
     pub images: bool = true
@@ -165,7 +167,11 @@ pub struct Chat {
     pub scroll: u64 = 0
     pub loading_older: bool = false
     pub input: tui.TextInputState
-    pub status: str = "Syncing. The first time this can take a few minutes."
+    pub status: str = ""
+    pub lang: Lang = .En
+    /// Nothing has arrived yet, or the connection is gone.
+    pub syncing: bool = true
+    pub offline: bool = false
     pub failed: bool = false
     pub outbox: Vec<Request> = []
     pub now: Now
@@ -174,8 +180,9 @@ pub struct Chat {
     pub list_again: bool = false
 }
 
-pub fn Chat.new(now: Now) -> Chat {
-    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), picker: Picker {}, now }
+pub fn Chat.new(now: Now, lang: Lang = .En) -> Chat {
+    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), picker: Picker {}, now, lang }
+    c.say(w("Syncing. The first time this can take a few minutes.", "Wird synchronisiert. Beim ersten Mal kann das einige Minuten dauern."))
     c.ask("status", "", "{}")
     c.ask("verify_list", "", "{}")
     c.list_rooms()
@@ -209,23 +216,36 @@ priv fn Chat.list_rooms(mut c: Chat) {
 
 priv fn room_args(room: str, more: str = "") -> str { "{\"room\":${quote(room)}$more}" }
 
-priv fn Chat.say(mut c: Chat, text: str) {
-    c.status = one_line(text)
+priv fn Chat.say(mut c: Chat, text: Words) {
+    c.status = one_line(text.of(c.lang))
     c.failed = false
 }
 
-/// An error with its way out, in the pane.
-priv fn Chat.explain(mut c: Chat, error: std.json.Cursor) {
-    c.panel = wrap(one_line("${text_at(error, "message")}."), 60)
-    c.panel.push("")
-    for line in wrap(one_line(text_at(error, "hint")), 60) { c.panel.push(line.clone()) }
-    c.panel.push("")
-    c.panel.push("Esc closes")
+priv fn closes() -> Words { w("Esc closes", "Esc schließt") }
+
+priv fn Chat.hush(mut c: Chat) {
+    c.status = ""
+    c.failed = false
 }
 
-pub fn Chat.warn(mut c: Chat, text: str) {
-    c.status = one_line(text)
+pub fn Chat.warn(mut c: Chat, text: Words) {
+    c.status = one_line(text.of(c.lang))
     c.failed = true
+}
+
+/// What went wrong. In other languages than English the kind of error is translated, and what the
+/// bridge says about it follows as it is.
+priv fn Chat.fail_with(mut c: Chat, code: str, message: str) {
+    c.warn(Words { en: message.clone(), de: "${error_words(code).de} ($message)" })
+}
+
+/// An error that needs the person to do something first, with the way out, in the pane.
+priv fn Chat.explain(mut c: Chat, code: str) {
+    c.panel = wrap("${error_words(code).of(c.lang)}.", 60)
+    c.panel.push("")
+    for line in wrap(way_out(code).of(c.lang), 60) { c.panel.push(line.clone()) }
+    c.panel.push("")
+    c.panel.push(closes().of(c.lang))
 }
 
 pub fn Chat.open_room(mut c: Chat, at: u64) {
@@ -233,7 +253,7 @@ pub fn Chat.open_room(mut c: Chat, at: u64) {
     c.selected = at
     let id = c.rooms[at].id.clone()
     if c.rooms[at].invited {
-        c.say("Joining ${c.rooms[at].name}")
+        c.say(w("Joining ${c.rooms[at].name}", "Trete ${c.rooms[at].name} bei"))
         c.ask("join", id, room_args(id))
         return
     }
@@ -253,7 +273,7 @@ pub fn Chat.show(mut c: Chat, move pane: Pane) {
     c.before = ""
     c.scroll = 0
     c.loading_older = false
-    c.say("Loading")
+    c.say(w("Loading", "Lädt"))
     c.reload()
 }
 
@@ -280,7 +300,7 @@ priv fn Chat.reload(mut c: Chat) {
     if c.pane is .Space { id, .. } {
         if id.is_empty() {
             c.listed = [Listed { id: s.id.clone(), name: s.name.clone(), space: true, joined: true } for s in c.spaces]
-            c.say(if c.listed.is_empty() { "You are in no space yet: /join #space:server" } else { SPACE_KEYS })
+            c.say(if c.listed.is_empty() { w("You are in no space yet: /join #space:server", "Du bist noch in keinem Space: /join #space:server") } else { space_keys() })
             return
         }
     } else if c.open.is_empty() { return }
@@ -324,7 +344,9 @@ priv fn Chat.set_rooms(mut c: Chat, data: std.json.Cursor) {
     c.all = rows
     c.spaces = spaces
     c.filter_rooms()
-    if c.status.starts_with("Syncing") { c.say(if c.rooms.is_empty() { "No rooms yet: /join #room:server" } else { "Up and Down choose a room, Enter opens it" }) }
+    if c.syncing {
+        c.syncing = false
+        c.say(if c.rooms.is_empty() { w("No rooms yet: /join #room:server", "Noch keine Räume: /join #raum:server") } else { w("Up and Down choose a room, Enter opens it", "Hoch und Runter wählen einen Raum, Eingabe öffnet ihn") }) }
 }
 
 /// Shows the rooms of the chosen space, keeping the selection where it was.
@@ -365,9 +387,9 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
             return
         }
         // Reading receipts are a courtesy; failing to send one is not worth a warning.
-        if op != "read" { c.warn(reply.message()) }
+        if op != "read" { c.fail_with(reply.code(), reply.message()) }
         // These need more than a line, because nothing goes out until the person has done something.
-        if one_of(reply.code(), ["device_not_verified", "identity_changed"]) { c.explain(cursor(reply.error)) }
+        if one_of(reply.code(), ["device_not_verified", "identity_changed"]) { c.explain(reply.code()) }
         return
     }
     let data = cursor(reply.data)
@@ -376,24 +398,24 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     } else if op == "packs" {
         if c.picker.open && room == c.open { c.fill_picker(data) }
     } else if op == "devices" {
-        c.panel = ["Devices of ${text_at(data, "user_id")}", ""]
-        for d in list_at(data, "devices") { c.panel.push(device_line(cursor(d), c.now)) }
-        c.say("Esc closes; /verify compares emoji with your other devices")
+        c.panel = [w("Devices of ${text_at(data, "user_id")}", "Geräte von ${text_at(data, "user_id")}").of(c.lang), ""]
+        for d in list_at(data, "devices") { c.panel.push(device_line(cursor(d), c.now, c.lang)) }
+        c.say(w("Esc closes; /verify compares emoji with your other devices", "Esc schließt; /verify vergleicht Emoji mit deinen anderen Geräten"))
     } else if op == "profile" {
-        c.panel = [one_line(text_at(data, "user_id")), "", "Name    ${one_line(text_at(data, "name"))}", "Avatar  ${one_line(text_at(data, "avatar_url"))}"]
-        c.say("Esc closes")
+        c.panel = [one_line(text_at(data, "user_id")), "", "${w("Name    ", "Name    ").of(c.lang)}${one_line(text_at(data, "name"))}", "${w("Avatar  ", "Bild    ").of(c.lang)}${one_line(text_at(data, "avatar_url"))}"]
+        c.say(closes())
     } else if op == "verify_list" {
         for step in list_at(data, "flows") { c.verification(cursor(step)) }
     } else if op == "verify_start" {
-        c.say("Accept the request on the other device")
+        c.say(w("Accept the request on the other device", "Nimm die Anfrage auf dem anderen Gerät an"))
     } else if op == "verify_answer" {
-        c.say("")
+        c.hush()
     } else if op == "download" {
-        c.say("Saved to ${text_at(data, "path")}")
+        c.say(w("Saved to ${text_at(data, "path")}", "Gespeichert unter ${text_at(data, "path")}"))
     } else if op == "status" {
         c.me = text_at(data, "user_id")
-        if raw_at(data, "warning") != "null" { c.explain(cursor(raw_at(data, "warning"))) }
-        if !flag_at(data, "logged_in") { c.warn("Not logged in. Leave with Ctrl-C and run: vena login @name:server") }
+        if raw_at(data, "warning") != "null" { c.explain(text_at(cursor(raw_at(data, "warning")), "code")) }
+        if !flag_at(data, "logged_in") { c.warn(w("Not logged in. Leave with Ctrl-C and run: vena login @name:server", "Nicht angemeldet. Beende mit Strg-C und starte: vena login @name:server")) }
     } else if op == "rooms" {
         c.set_rooms(data)
     } else if op == "shown" && room == c.place() && c.pane is .Space { .. } {
@@ -402,7 +424,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         // Threads and pins come latest first, but are read like messages, latest last.
         c.messages = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else if c.pane == .Pins { upside_down(list_at(data, "messages")) } else { list_at(data, "messages") }
         c.before = text_at(data, "before")
-        if !c.failed { c.say("") }
+        if !c.failed { c.hush() }
         c.mark_read()
     } else if op == "older" && room == c.place() {
         let all = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else { list_at(data, "messages") }
@@ -410,9 +432,9 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         c.messages = all
         c.before = text_at(data, "before")
     } else if op == "send" || op == "send_file" || op == "send_sticker" {
-        c.say("")
+        c.hush()
     } else if op == "join" || op == "leave" || op == "create" {
-        c.say("")
+        c.hush()
         if op == "leave" && room == c.open {
             c.open = ""
             c.title = ""
@@ -422,11 +444,11 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         if c.pane is .Space { .. } { c.reload() }
         c.list_rooms()
     } else if op == "react" || op == "edit" || op == "pin" || op == "unpin" || op == "redact" || op == "unreact" || op == "vote" || op == "end_poll" || op == "poll" {
-        c.say("")
+        c.hush()
         // Votes are counted by the server, not in the event.
         if c.pane == .Pins || op == "vote" || op == "end_poll" { c.reload() }
     } else if op != "read" && op != "shown" && op != "older" {
-        c.say("Done")
+        c.say(w("Done", "Fertig"))
     }
 }
 
@@ -438,19 +460,24 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
         return
     }
     if kind == "sync_error" {
-        c.warn("Offline: ${text_at(cursor(raw_at(e, "error")), "message")}")
+        let error = cursor(raw_at(e, "error"))
+        c.offline = true
+        c.warn(w("Offline: ${text_at(error, "message")}", "Offline: ${error_words(text_at(error, "code")).de} (${text_at(error, "message")})"))
         return
     }
     if kind == "verification" {
         c.verification(e)
         return
     }
-    if c.failed && c.status.starts_with("Offline") { c.say("") }
+    if c.offline {
+        c.offline = false
+        c.hush()
+    }
     let here = text_at(e, "room_id") == c.open && !c.open.is_empty()
     if flag_at(e, "notify") && c.notify && (!here || !c.focused || !c.shown) {
         let m = cursor(raw_at(e, "message"))
         let place = if c.account.is_empty() { "" } else { "${c.account}: " }
-        c.notices.push((one_line("$place${text_at(e, "room_name")}"), one_line("${if doubt_of(m).is_empty() { "" } else { "UNVERIFIED " }}${text_at(m, "sender")}: ${body_of(m)}")))
+        c.notices.push((one_line("$place${text_at(e, "room_name")}"), one_line("${if doubt_of(m).is_empty() { "" } else { w("UNVERIFIED ", "NICHT VERIFIZIERT ").of(c.lang) }}${text_at(m, "sender")}: ${body_of(m, c.lang)}")))
     }
     if here && kind == "message" && (c.pane == .Room || c.pane is .Thread { .. }) {
         let m = raw_at(e, "message")
@@ -529,7 +556,7 @@ priv fn Chat.open_view(mut c: Chat, event: str) {
     // The size may have changed since the last time.
     if c.pictures.contains(key) { let _ = c.pictures.remove(key) }
     c.ask_picture(key, event, c.pane_size.w, c.pane_size.h)
-    c.say("Esc closes the picture")
+    c.say(w("Esc closes the picture", "Esc schließt das Bild"))
 }
 
 /// The picture in a `preview` answer. Anything that does not add up is an empty one.
@@ -551,13 +578,13 @@ priv fn Chat.verification(mut c: Chat, step: std.json.Cursor) {
         let ours = if c.verifying is .Some(v) { v.flow == flow } else { false }
         if !ours { return }
         c.verifying = .None
-        if state == "done" { c.say("Verified") } else { c.warn("Not verified: ${text_at(step, "reason")}") }
+        if state == "done" { c.say(w("Verified", "Verifiziert")) } else { c.warn(w("Not verified: ${text_at(step, "reason")}", "Nicht verifiziert (${text_at(step, "reason")})")) }
         return
     }
     let device = text_at(step, "device_id")
-    let who = one_line("${text_at(step, "user_id")}${if device.is_empty() { "" } else { ", device $device" }}")
-    if !c.shown && state == "requested" { c.notices.push((c.account.clone(), "$who wants to verify")) }
-    c.verifying = .Some(Verifying { flow, state, who, emoji: emoji_line(step) })
+    let who = one_line("${text_at(step, "user_id")}${if device.is_empty() { "" } else { w(", device $device", ", Gerät $device").of(c.lang) }}")
+    if !c.shown && state == "requested" { c.notices.push((c.account.clone(), w("$who wants to verify", "$who möchte verifizieren").of(c.lang))) }
+    c.verifying = .Some(Verifying { flow, state, who, emoji: emoji_line(step, c.lang) })
 }
 
 priv fn Chat.answer_verification(mut c: Chat, yes: bool) {
@@ -568,11 +595,11 @@ priv fn Chat.answer_verification(mut c: Chat, yes: bool) {
 
 priv fn has_picture(m: std.json.Cursor) -> bool { one_of(text_at(m, "type"), ["image", "sticker"]) }
 
-const PICKER_KEYS: str = "Type to search, Up and Down choose, Enter takes it, Esc closes"
+priv fn picker_keys() -> Words { w("Type to search, Up and Down choose, Enter takes it, Esc closes", "Tippen sucht, Hoch und Runter wählen, Eingabe nimmt es, Esc schließt") }
 
 priv fn Chat.open_picker(mut c: Chat, sticker: bool, filter: str) {
     if c.open.is_empty() {
-        c.warn("Open a room first, or see /help")
+        c.warn(w("Open a room first, or see /help", "Öffne zuerst einen Raum, oder siehe /help"))
         return
     }
     c.pick = ""
@@ -580,7 +607,7 @@ priv fn Chat.open_picker(mut c: Chat, sticker: bool, filter: str) {
     c.view = ""
     c.picker = Picker { open: true, sticker, filter: filter.clone() }
     c.ask("packs", c.open.clone(), room_args(c.open, ",\"limit\":1000,\"kind\":\"${if sticker { "sticker" } else { "emoji" }}\""))
-    c.say("Loading")
+    c.say(w("Loading", "Lädt"))
 }
 
 priv fn Chat.fill_picker(mut c: Chat, data: std.json.Cursor) {
@@ -595,7 +622,7 @@ priv fn Chat.fill_picker(mut c: Chat, data: std.json.Cursor) {
             })
         }
     }
-    c.say(if c.picker.all.is_empty() { "There are none here. vena pack-create and pack-add make some" } else { PICKER_KEYS })
+    c.say(if c.picker.all.is_empty() { w("There are none here. vena pack-create and pack-add make some", "Hier gibt es keine. vena pack-create und pack-add legen welche an") } else { picker_keys() })
 }
 
 /// What the search leaves.
@@ -635,19 +662,19 @@ pub fn Chat.take_choice(mut c: Chat, at: u64) {
     let x = found[at].clone()
     let sticker = c.picker.sticker
     c.picker = Picker {}
-    c.say("")
+    c.hush()
     let name = quote("${x.shortcode}/${x.pack}")
     if sticker {
         let reply = if c.draft is .Reply { event } { ",\"reply_to\":${quote(event)}" } else { "" }
         c.ask("send_sticker", c.open.clone(), room_args(c.open, ",\"sticker\":$name$reply${c.thread_arg()}"))
         if c.draft is .Reply { .. } { c.draft = .Message }
         c.scroll = 0
-        c.say("Sending")
+        c.say(w("Sending", "Wird gesendet"))
     } else if c.draft is .React { event } {
         c.ask("react", c.open.clone(), room_args(c.open, ",\"event\":${quote(event)},\"key\":$name,\"custom\":true"))
         c.draft = .Message
         c.input.clear()
-        c.say("Sending")
+        c.say(w("Sending", "Wird gesendet"))
     } else {
         let _ = c.input.insert(":${x.shortcode}:")
         c.emoji.push((x.shortcode, x.pack))
@@ -672,7 +699,7 @@ priv fn Chat.emoji_arg(c: Chat, body: str) -> str {
 priv fn draw_picker(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u64, space: u64) {
     let found = c.picker.found()
     v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
-        v_text(mut v, ui.tokens.fit("${if c.picker.sticker { "Stickers" } else { "Custom emoji" }}: ${one_line(c.picker.filter)}_", inner, .Right), th.accent)
+        v_text(mut v, ui.tokens.fit("${(if c.picker.sticker { w("Stickers", "Sticker") } else { w("Custom emoji", "Eigene Emoji") }).of(c.lang)}: ${one_line(c.picker.filter)}_", inner, .Right), th.accent)
         let shown = space - std.num.min(space, 1)
         let first = if shown > 0 && c.picker.chosen >= shown { c.picker.chosen + 1 - shown } else { 0 }
         for i in first..std.num.min(found.len(), first + shown) {
@@ -717,7 +744,7 @@ pub fn Chat.pick_message(mut c: Chat, event: str) {
 
 priv fn Chat.say_keys(mut c: Chat) {
     let poll = if c.picked() is .Some(m) { text_at(cursor(m), "type") == "poll" } else { false }
-    c.say(if poll { POLL_KEYS } else { PICK_KEYS })
+    c.say(if poll { poll_keys() } else { pick_keys() })
 }
 
 /// Chooses answer `n` of the picked poll, or takes it back; with one allowed it replaces the last.
@@ -734,11 +761,11 @@ priv fn Chat.vote(mut c: Chat, m: std.json.Cursor, n: u64) {
         if wanted { chosen.push(quote("${i + 1}")) }
     }
     c.ask("vote", c.open.clone(), room_args(c.open, ",\"event\":${quote(c.pick)},\"choice\":[${std.text.join(chosen, ",")}]"))
-    c.say("Voting")
+    c.say(w("Voting", "Stimme wird abgegeben"))
 }
 
-const PICK_KEYS: str = "r reply  a react  u unreact  e edit  d delete  s save  v view  t thread  p pin  P unpin  Esc back"
-const POLL_KEYS: str = "1-9 vote  x end the poll  r reply  a react  t thread  p pin  d delete  Esc back"
+priv fn pick_keys() -> Words { w("r reply  a react  u unreact  e edit  d delete  s save  v view  t thread  p pin  P unpin  Esc back", "r antworten  a reagieren  u Reaktion weg  e ändern  d löschen  s sichern  v ansehen  t Thread  p anheften  P lösen  Esc zurück") }
+priv fn poll_keys() -> Words { w("1-9 vote  x end the poll  r reply  a react  t thread  p pin  d delete  Esc back", "1-9 abstimmen  x Umfrage beenden  r antworten  a reagieren  t Thread  p anheften  d löschen  Esc zurück") }
 
 /// A key while a message is picked.
 priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
@@ -756,35 +783,35 @@ priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
     if poll && code >= '1' && code <= '9' { c.vote(m, (code - '0').to_u64())
     } else if poll && code == 'x' {
         c.ask("end_poll", c.open.clone(), target)
-        c.say("Working")
+        c.say(w("Working", "Einen Moment"))
     } else if code == 'v' {
-        if has_picture(m) { c.open_view(id) } else { c.warn("This message has no picture") }
+        if has_picture(m) { c.open_view(id) } else { c.warn(w("This message has no picture", "Diese Nachricht hat kein Bild")) }
     } else if code == terminal.KEY_UP || code == 'k' { c.pick_by(false)
     } else if code == terminal.KEY_DOWN || code == 'j' { c.pick_by(true)
     } else if code == 'r' { c.compose(.Reply(id), "")
     } else if code == 'a' { c.compose(.React(id), "")
     } else if code == 'e' {
-        if own { c.compose(.Edit(id), text_at(m, "body")) } else { c.warn("Only your own messages can be edited") }
+        if own { c.compose(.Edit(id), text_at(m, "body")) } else { c.warn(w("Only your own messages can be edited", "Nur eigene Nachrichten lassen sich ändern")) }
     } else if code == 'd' {
         if sure {
             c.ask("redact", c.open.clone(), target)
             c.pick = ""
-            c.say("Deleting")
+            c.say(w("Deleting", "Wird gelöscht"))
         } else {
             c.sure = true
-            c.warn("Delete this message for everyone? d again deletes it")
+            c.warn(w("Delete this message for everyone? d again deletes it", "Diese Nachricht für alle löschen? Noch einmal d löscht sie"))
         }
     } else if code == 'u' {
         c.ask("unreact", c.open.clone(), target)
-        c.say("Working")
+        c.say(w("Working", "Einen Moment"))
     } else if code == 's' {
-        if raw_at(m, "media") == "null" { c.warn("This message has no file") } else {
+        if raw_at(m, "media") == "null" { c.warn(w("This message has no file", "Diese Nachricht hat keine Datei")) } else {
             c.ask("download", c.open.clone(), target)
-            c.say("Downloading")
+            c.say(w("Downloading", "Wird heruntergeladen"))
         }
     } else if code == 'p' || code == 'P' {
         c.ask(if code == 'p' { "pin" } else { "unpin" }, c.open.clone(), target)
-        c.say("Working")
+        c.say(w("Working", "Einen Moment"))
     } else if code == 't' || code == terminal.KEY_ENTER {
         let thread = text_at(m, "thread")
         c.show(.Thread(if thread.is_empty() { id } else { thread }))
@@ -796,11 +823,12 @@ priv fn Chat.compose(mut c: Chat, move draft: Draft, text: str) {
     c.pick = ""
     c.input.clear()
     let _ = c.input.insert(text)
-    c.say("")
+    c.hush()
 }
 
 /// One step back: from a panel, a pick, a draft, some text, then the pane.
 priv fn Chat.back(mut c: Chat) {
+    c.panel_top = 0
     if c.picker.open { c.picker = Picker {}
     } else if !c.view.is_empty() { c.view = ""
     } else if !c.panel.is_empty() { c.panel = []
@@ -816,7 +844,7 @@ priv fn Chat.back(mut c: Chat) {
     } else if c.pane != .Room { c.show(.Room)
     } else { return }
     c.sure = false
-    c.say("")
+    c.hush()
 }
 
 const HELP: str = """
@@ -842,6 +870,29 @@ Commands
   //text sends a message that starts with a slash
 """
 
+const HILFE: str = """
+Tasten
+  Hoch, Runter      Raum wählen; Eingabe bei leerem Feld öffnet ihn
+  Tab               Nachricht wählen; ihre Tasten stehen dann unten
+  Umschalt-Tab      nächster Space
+  Strg-G            eigenes Emoji wählen
+  Strg-O            nächstes Konto, wenn es mehrere gibt
+  Bild auf, ab      blättern
+  Esc               zurück
+  Strg-C            beenden
+
+Befehle
+  /space [NAME]     in einen Space schauen und Räumen darin beitreten
+  /join RAUM   /leave   /dm @USER   /invite @USER   /topic TEXT
+  /kick @USER   /ban @USER   /unban @USER
+  /sticker [SUCHE]   /emoji [SUCHE]
+  /threads   /pins   /file PFAD   /poll FRAGE | ANTWORT | ANTWORT
+  /account NAME
+  /profile [@USER]   /name NEUER NAME   /avatar PFAD
+  /devices [@USER]   /verify [@USER]   /trust @USER
+  //text sendet eine Nachricht, die mit einem Schrägstrich beginnt
+"""
+
 priv fn Chat.command(mut c: Chat, line: str) {
     let space = line.find(" ") ?? line.len()
     let name = line[0..space].clone()
@@ -850,8 +901,9 @@ priv fn Chat.command(mut c: Chat, line: str) {
     let room = c.open.clone()
     let user = if given { "{\"user\":${quote(rest)}}" } else { "{}" }
     if name == "/help" {
-        c.panel = HELP.lines()
-        c.say("Esc closes")
+        c.panel = w(HELP, HILFE).of(c.lang).lines()
+        c.panel_top = 0
+        c.say(w("Esc closes, PgUp and PgDn scroll", "Esc schließt, Bild auf und ab blättern"))
         return
     } else if name == "/space" {
         c.browse(rest)
@@ -868,7 +920,7 @@ priv fn Chat.command(mut c: Chat, line: str) {
     } else if name == "/name" && given { c.ask("set_profile", "", "{\"name\":${quote(rest)}}")
     } else if name == "/avatar" && given { c.ask("set_avatar", "", "{\"path\":${quote(rest)}}")
     } else if room.is_empty() {
-        c.warn("Open a room first, or see /help")
+        c.warn(w("Open a room first, or see /help", "Öffne zuerst einen Raum, oder siehe /help"))
         return
     } else if name == "/sticker" || name == "/emoji" {
         c.open_picker(name == "/sticker", rest)
@@ -889,10 +941,10 @@ priv fn Chat.command(mut c: Chat, line: str) {
     } else if name == "/topic" { c.ask("set_room", room, room_args(room, ",\"topic\":${quote(rest)}"))
     } else if name == "/file" && given { c.ask("send_file", room, room_args(room, ",\"path\":${quote(rest)}${c.thread_arg()}"))
     } else {
-        c.warn("There is no such command, or something is missing: /help")
+        c.warn(w("There is no such command, or something is missing: /help", "Diesen Befehl gibt es nicht, oder es fehlt etwas: /help"))
         return
     }
-    c.say("Working")
+    c.say(w("Working", "Einen Moment"))
 }
 
 priv fn Chat.thread_arg(c: Chat) -> str {
@@ -914,7 +966,7 @@ pub fn Chat.submit_input(mut c: Chat) {
     if acted {
         let (op, key) = if c.draft is .Edit { .. } { ("edit", "body") } else { ("react", "key") }
         c.ask(op, c.open.clone(), room_args(c.open, ",\"event\":${quote(target)},${quote(key)}:${quote(text)}"))
-        c.say("Sending")
+        c.say(w("Sending", "Wird gesendet"))
     } else if text.starts_with("/") && !text.starts_with("//") {
         c.command(text)
         // What was refused stays, to be corrected.
@@ -925,10 +977,10 @@ pub fn Chat.submit_input(mut c: Chat) {
             return
         }
     } else if c.pane == .Threads || c.pane == .Pins || c.pane is .Space { .. } {
-        c.warn("Esc goes back to the room, where you can write")
+        c.warn(w("Esc goes back to the room, where you can write", "Esc führt zurück in den Raum, wo du schreiben kannst"))
         return
     } else if c.open.is_empty() {
-        c.warn("Open a room first: Up, Down, Enter with nothing typed")
+        c.warn(w("Open a room first: Up, Down, Enter with nothing typed", "Öffne zuerst einen Raum: Hoch, Runter, Eingabe bei leerem Feld"))
         return
     } else {
         let body = if text.starts_with("//") { text[1..text.len()].clone() } else { text }
@@ -936,7 +988,7 @@ pub fn Chat.submit_input(mut c: Chat) {
         c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}$reply${c.thread_arg()}${c.emoji_arg(body)}"))
         c.emoji = []
         c.scroll = 0
-        c.say("Sending")
+        c.say(w("Sending", "Wird gesendet"))
     }
     c.draft = .Message
     c.input.clear()
@@ -998,6 +1050,9 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
         if c.selected > 0 { c.selected -= 1 }
     } else if code == terminal.KEY_DOWN {
         if c.selected + 1 < c.rooms.len() { c.selected += 1 }
+    } else if !c.panel.is_empty() && (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) {
+        let down = code == terminal.KEY_PAGE_DOWN
+        c.panel_top = if down { c.panel_top + 10 } else { c.panel_top - std.num.min(c.panel_top, 10) }
     } else if code == terminal.KEY_PAGE_UP {
         c.scroll_by(10)
     } else if code == terminal.KEY_PAGE_DOWN {
@@ -1063,20 +1118,20 @@ pub fn rows(c: Chat, width: u64) -> Vec<Row> {
         last_sender = sender
         last_ts = ts
         let marks = ""
-        if flag_at(m, "edited") { marks.push(" (edited)") }
-        if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
-        if !text_at(m, "thread").is_empty() && c.pane == .Room { marks.push(" (thread)") }
-        if number_at(m, "thread_count") > 0 { marks.push(" (${number_at(m, "thread_count")} in thread)") }
-        let doubt = doubt_of(m)
+        if flag_at(m, "edited") { marks.push(w(" (edited)", " (geändert)").of(c.lang)) }
+        if !text_at(m, "reply_to").is_empty() { marks.push(w(" (reply)", " (Antwort)").of(c.lang)) }
+        if !text_at(m, "thread").is_empty() && c.pane == .Room { marks.push(w(" (thread)", " (Thread)").of(c.lang)) }
+        if number_at(m, "thread_count") > 0 { marks.push(w(" (${number_at(m, "thread_count")} in thread)", " (${number_at(m, "thread_count")} im Thread)").of(c.lang)) }
+        let doubt = doubt_of(m, c.lang)
         if !doubt.is_empty() {
             // Old messages from the key backup are all of this kind; a mark is enough for them.
-            if doubt_code(m) == "unproven" { marks.push(" (origin not proven)") } else {
-                for line in wrap(safe("! UNVERIFIED: $doubt"), width - std.num.min(width, 2)) {
+            if doubt_code(m) == "unproven" { marks.push(w(" (origin not proven)", " (Herkunft nicht bewiesen)").of(c.lang)) } else {
+                for line in wrap(safe(w("! UNVERIFIED: $doubt", "! NICHT VERIFIZIERT: $doubt").of(c.lang)), width - std.num.min(width, 2)) {
                     out.push(Row { text: "  $line", look: .Warn, event: event.clone() })
                 }
             }
         }
-        for line in wrap(safe("${body_of(m)}$marks"), width - std.num.min(width, 2)) {
+        for line in wrap(safe("${body_of(m, c.lang)}$marks"), width - std.num.min(width, 2)) {
             out.push(Row { text: "  $line", look: .Body, event: event.clone() })
         }
         if c.pictures.get_view(event) is .Some(p) {
@@ -1117,9 +1172,16 @@ pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
         }
         let pen = if c.failed { th.danger } else { th.quiet }
         let asked = if c.verifying is .Some(flow) {
-            if flow.state == "requested" { "${flow.who} wants to verify: Ctrl-Y accepts, Ctrl-N declines" } else if flow.state == "compare" { "Same emoji on ${flow.who}? Ctrl-Y they match, Ctrl-N they do not" } else { "Verifying ${flow.who}: waiting for the other side. Ctrl-N cancels" }
+            let ask = if flow.state == "requested" {
+                w("${flow.who} wants to verify: Ctrl-Y accepts, Ctrl-N declines", "${flow.who} möchte verifizieren: Strg-Y nimmt an, Strg-N lehnt ab")
+            } else if flow.state == "compare" {
+                w("Same emoji on ${flow.who}? Ctrl-Y they match, Ctrl-N they do not", "Dieselben Emoji auf ${flow.who}? Strg-Y ja, Strg-N nein")
+            } else {
+                w("Verifying ${flow.who}: waiting for the other side. Ctrl-N cancels", "${flow.who} wird verifiziert, die andere Seite ist dran. Strg-N bricht ab")
+            }
+            ask.of(c.lang)
         } else { "" }
-        let status = if !asked.is_empty() { asked } else if c.status.is_empty() { "${c.me}   Enter sends, Tab picks a message, /help, Ctrl-C quits" } else { c.status.clone() }
+        let status = if !asked.is_empty() { asked } else if c.status.is_empty() { w("${c.me}   Enter sends, Tab picks a message, /help, Ctrl-C quits", "${c.me}   Eingabe sendet, Tab wählt eine Nachricht, /help, Strg-C beendet").of(c.lang) } else { c.status.clone() }
         v.text(" ${ui.tokens.fit(status, total.to_u64() - std.num.min(total.to_u64(), 2), .Right)}", tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, width: .Fill })
     }
 }
@@ -1130,12 +1192,12 @@ priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, hei
         if !c.account.is_empty() {
             header += 2
             v_text(mut v, ui.tokens.fit("  ${c.account}", width.to_u64(), .Right), th.title)
-            v_text(mut v, ui.tokens.fit("  Ctrl-O: ${c.others}", width.to_u64(), .Right), th.quiet)
+            v_text(mut v, ui.tokens.fit(w("  Ctrl-O: ${c.others}", "  Strg-O: ${c.others}").of(c.lang), width.to_u64(), .Right), th.quiet)
         }
         if !c.spaces.is_empty() {
-            let name = "All rooms"
+            let name = w("All rooms", "Alle Räume").of(c.lang)
             for s in c.spaces { if s.id == c.space { name = s.name.clone() } }
-            v.text(ui.tokens.fit("  $name (Shift-Tab)", width.to_u64(), .Right), tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+            v.text(ui.tokens.fit(w("  $name (Shift-Tab)", "  $name (Umschalt-Tab)").of(c.lang), width.to_u64(), .Right), tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
         }
         let shown = height.to_u64() - std.num.min(height.to_u64(), header)
         let first = if c.selected >= shown { c.selected + 1 - shown } else { 0 }
@@ -1160,9 +1222,9 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         let title = if c.title.is_empty() && !(c.pane is .Space { .. }) { "vena" } else {
             match c.pane {
                 .Room => c.title.clone(),
-                .Thread { .. } => "${c.title} > Thread",
-                .Threads => "${c.title} > Threads",
-                .Pins => "${c.title} > Pinned",
+                .Thread { .. } => "${c.title} > ${w("Thread", "Thread").of(c.lang)}",
+                .Threads => "${c.title} > ${w("Threads", "Threads").of(c.lang)}",
+                .Pins => "${c.title} > ${w("Pinned", "Angeheftet").of(c.lang)}",
                 .Space { name, .. } => {
                     let names = [w.name.clone() for w in c.way]
                     names.push(name.clone())
@@ -1175,7 +1237,7 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         let space = if height > 5 { height.to_u64() - 4 } else { 1 }
         if c.verifying is .Some(flow) {
             if flow.state == "compare" {
-                for line in wrap("Compare with ${flow.who}:\n\n${flow.emoji}\n\nThe same, in the same order?", inner) {
+                for line in wrap(w("Compare with ${flow.who}:\n\n${flow.emoji}\n\nThe same, in the same order?", "Vergleiche mit ${flow.who}:\n\n${flow.emoji}\n\nDieselben, in derselben Reihenfolge?").of(c.lang), inner) {
                     v_text(mut v, line, th.title)
                 }
                 return
@@ -1186,20 +1248,20 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         if c.picker.open { draw_picker(c, mut v, th, inner, space)
         } else if !c.view.is_empty() { draw_view(c, mut v, th, space)
         } else if !c.panel.is_empty() {
-            for i in 0..std.num.min(c.panel.len(), space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
+            c.panel_top = std.num.min(c.panel_top, c.panel.len() - std.num.min(c.panel.len(), space))
+            for i in c.panel_top..std.num.min(c.panel.len(), c.panel_top + space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
             v.spacer(.Fixed(1), .Fill)
         } else if c.pane is .Space { .. } { draw_listed(c, mut v, th, inner, space)
         } else { draw_messages(mut c, mut v, th, inner, space) }
-        let drafting = match c.draft {
-            .Message => "",
-            .Reply { .. } => "Reply (Esc cancels)",
-            .Edit { .. } => "New text (Esc cancels)",
-            .React { .. } => "An emoji to react with, or Ctrl-G for custom ones (Esc cancels)",
+        let hint = match c.draft {
+            .Message => if c.pane is .Thread { .. } { w("Message to this thread, Esc leaves it", "Nachricht in diesen Thread, Esc verlässt ihn") } else { w("Message, or /help", "Nachricht, oder /help") },
+            .Reply { .. } => w("Reply (Esc cancels)", "Antwort (Esc bricht ab)"),
+            .Edit { .. } => w("New text (Esc cancels)", "Neuer Text (Esc bricht ab)"),
+            .React { .. } => w("An emoji to react with, or Ctrl-G for custom ones (Esc cancels)", "Ein Emoji als Reaktion, oder Strg-G für eigene (Esc bricht ab)"),
         }
-        let hint = if !drafting.is_empty() { drafting } else if c.pane is .Thread { .. } { "Message to this thread, Esc leaves it" } else { "Message, or /help" }
         c.input.sync_scroll(width - std.num.min(width, 4), 1)
         let border = if c.draft == .Message { th.border_focus } else { th.warn.foreground }
-        tui.text_input_themed(mut v, "input", mut c.input, hint, tui.TextInputOptions { border: .Rounded, height: .Fixed(3), border_color: border })
+        tui.text_input_themed(mut v, "input", mut c.input, hint.of(c.lang), tui.TextInputOptions { border: .Rounded, height: .Fixed(3), border_color: border })
     }
 }
 
@@ -1208,7 +1270,7 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
 priv fn draw_view(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, space: u64) {
     v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), background: th.sunken, clip: true }) { mut v =>
         if c.pictures.get_view(large(c.view)) is .Some(p) {
-            if p.width == 0 { v_text(mut v, "Loading", th.quiet) }
+            if p.width == 0 { v_text(mut v, w("Loading", "Lädt").of(c.lang), th.quiet) }
             if p.sixel.is_empty() {
                 for i in 0..std.num.min(p.lines(), space) { draw_line(mut v, p, i) }
             }
@@ -1305,7 +1367,7 @@ priv fn pixel(p: Picture, x: u64, y: u64) -> tui.Color {
     tui.Color.rgb(p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
 }
 
-const SPACE_KEYS: str = "Up, Down choose, Enter opens or joins, Esc back"
+priv fn space_keys() -> Words { w("Up, Down choose, Enter opens or joins, Esc back", "Hoch, Runter wählen, Eingabe öffnet oder tritt bei, Esc zurück") }
 
 priv fn Chat.set_listed(mut c: Chat, data: std.json.Cursor) {
     c.listed = []
@@ -1324,7 +1386,7 @@ priv fn Chat.set_listed(mut c: Chat, data: std.json.Cursor) {
         })
     }
     c.chosen = std.num.min(c.chosen, c.listed.len() - std.num.min(c.listed.len(), 1))
-    c.say(if c.listed.is_empty() { "This space lists no rooms you can see" } else if flag_at(data, "more") { "Only the first are shown. $SPACE_KEYS" } else { SPACE_KEYS })
+    c.say(if c.listed.is_empty() { w("This space lists no rooms you can see", "Dieser Space zeigt keine Räume, die du sehen kannst") } else if flag_at(data, "more") { w("Only the first are shown. ${space_keys().en}", "Nur die ersten werden gezeigt. ${space_keys().de}") } else { space_keys() })
 }
 
 /// Opens the space browser: at a space given by name, at the chosen one, or at the list of them.
@@ -1335,10 +1397,10 @@ priv fn Chat.browse(mut c: Chat, name: str) {
         if s.name == name || s.id == name || (name.is_empty() && s.id == c.space) { wanted = .Some(s.clone()) }
     }
     if wanted is .None && !name.is_empty() {
-        c.warn("You are in no space called $name")
+        c.warn(w("You are in no space called $name", "Du bist in keinem Space namens $name"))
         return
     }
-    let s = wanted ?? Space { id: "", name: "Spaces" }
+    let s = wanted ?? Space { id: "", name: w("Spaces", "Spaces").of(c.lang) }
     c.enter_space(s.id, s.name)
 }
 
@@ -1365,20 +1427,20 @@ pub fn Chat.take_listed(mut c: Chat, at: u64) {
                 return
             }
         }
-        c.warn("${l.name} is on its way. Try again in a moment")
+        c.warn(w("${l.name} is on its way. Try again in a moment", "${l.name} ist unterwegs. Versuche es gleich noch einmal"))
     } else {
         let via = [quote(v) for v in l.via]
-        c.say("Joining ${l.name}")
+        c.say(w("Joining ${l.name}", "Trete ${l.name} bei"))
         c.ask("join", l.id, room_args(l.id, ",\"via\":[${std.text.join(via, ",")}]"))
     }
 }
 
 /// One entry of the space browser in a line.
-pub fn listed_line(l: Listed, width: u64) -> str {
+pub fn listed_line(l: Listed, width: u64, lang: Lang = .En) -> str {
     let mark = if l.space { ">" } else if l.joined { " " } else { "+" }
-    let state = if l.invited { "invited" } else if l.joined { "joined" } else if l.space { "space" } else { "" }
+    let state = if l.invited { w("invited", "eingeladen") } else if l.joined { w("joined", "dabei") } else if l.space { w("space", "Space") } else { w("", "") }
     let members = if l.members > 0 { "${l.members}" } else { "" }
-    let end = " ${ui.tokens.fit(members, 6, .Right)} ${ui.tokens.fit(state, 7, .Right)}"
+    let end = " ${ui.tokens.fit(members, 6, .Right)} ${ui.tokens.fit(state.of(lang), 10, .Right)}"
     let room = width - std.num.min(width, end.len() + 2)
     let text = if l.topic.is_empty() { l.name.clone() } else { "${l.name}  ${l.topic}" }
     let shown = ui.tokens.fit(text, room, .Right)
@@ -1392,7 +1454,7 @@ priv fn draw_listed(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u64, sp
             let l = c.listed[i]
             let pen = if l.space { th.accent } else if l.joined { th.text } else { th.title }
             v.box_keyed("listed-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if i == c.chosen { th.selected } else { th.base } }) { mut v =>
-                v_text(mut v, listed_line(l, inner), pen)
+                v_text(mut v, listed_line(l, inner, c.lang), pen)
                 v.on_click(.Take(i))
             }
         }
@@ -1436,6 +1498,7 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
         params: [
             Param { name: "no_images", kind: .Flag, help: "Do not load pictures" },
             Param { name: "no_notify", kind: .Flag, help: "Do not notify about new messages" },
+            Param { name: "lang", kind: .Text, help: "Language; the locale decides by default", choices: ["en", "de"] },
         ]
     }
     let options = cursor(parse_args(op, argv)?)
@@ -1452,7 +1515,9 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
     defer std.sync.Channel.release(inbox)
     let waker = wake.waker()
     let done = std.sync.Atomic.new(false)
-    let desk = Desk.new([a.name.clone() for a in accounts], now())
+    let chosen = text_at(options, "lang")
+    let lang = if chosen.is_empty() { session_lang() } else { lang_of(chosen) }
+    let desk = Desk.new([a.name.clone() for a in accounts], now(), lang)
     for c in mut desk.chats {
         c.images = !flag_at(options, "no_images")
         c.graphics = graphics_of(caps)

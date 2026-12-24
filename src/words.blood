@@ -1,0 +1,73 @@
+/// The languages of the terminal client. A text is written down in both at once, where it is used,
+/// so that neither can be forgotten. Everything for agents and scripts is English only.
+namespace vena
+
+@derive(Copy, Eq)
+pub enum Lang { En, De }
+
+/// One text in every language.
+pub struct Words { pub en: str, pub de: str }
+
+pub fn w(en: str, de: str) -> Words { Words { en: en.clone(), de: de.clone() } }
+
+/// The text in the language of the person.
+pub fn Words.of(t: Words, lang: Lang) -> str {
+    match lang {
+        .En => t.en.clone(),
+        .De => t.de.clone(),
+    }
+}
+
+/// The language of a locale such as `de_AT.UTF-8`; English for all we have no words for.
+pub fn lang_of(locale: str) -> Lang {
+    let end = locale.len()
+    for i in 0..locale.len() {
+        let b = locale.byte(i)
+        if (b == '_' || b == '.' || b == '@' || b == '-') && i < end { end = i }
+    }
+    if locale[0..end] == "de" { .De } else { .En }
+}
+
+/// The locale of the session, by the order of POSIX: the first of these that is set decides.
+pub fn session_lang() -> Lang needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(locale) { return lang_of(locale) }
+    }
+    .En
+}
+
+/// What an error code of the bridge means. The details that come with it are English.
+pub fn error_words(code: str) -> Words {
+    if code == "invalid_args" { return w("That is not possible", "Das geht so nicht") }
+    if code == "not_logged_in" { return w("Not logged in", "Nicht angemeldet") }
+    if code == "already_logged_in" { return w("Already logged in", "Schon angemeldet") }
+    if code == "not_found" { return w("Not found", "Nicht gefunden") }
+    if code == "ambiguous" { return w("Not clear which is meant", "Nicht eindeutig") }
+    if code == "forbidden" { return w("Not allowed", "Nicht erlaubt") }
+    if code == "denied" { return w("Refused", "Abgelehnt") }
+    if code == "password_required" { return w("The server wants the password", "Der Server verlangt das Passwort") }
+    if code == "device_not_verified" { return w("This device is not verified, so it cannot send encrypted messages", "Dieses Gerät ist nicht verifiziert und kann deshalb keine verschlüsselten Nachrichten senden") }
+    if code == "identity_changed" { return w("Someone you verified has a new encryption identity, so nothing was sent", "Jemand, den du verifiziert hast, hat eine neue Verschlüsselungs-Identität. Deshalb wurde nichts gesendet") }
+    if code == "network" { return w("No connection", "Keine Verbindung") }
+    if code == "rate_limited" { return w("Too many requests, try again later", "Zu viele Anfragen, versuche es später noch einmal") }
+    if code == "busy" { return w("Busy, try again", "Beschäftigt, versuche es noch einmal") }
+    if code == "server" { return w("The server failed", "Fehler beim Server") }
+    if code == "timeout" { return w("That took too long", "Das hat zu lange gedauert") }
+    if code == "uncertain" { return w("Unclear whether it worked", "Unklar, ob es geklappt hat") }
+    if code == "io" { return w("The file cannot be read or written", "Die Datei kann nicht gelesen oder geschrieben werden") }
+    w("Something went wrong", "Etwas ist schiefgegangen")
+}
+
+/// The way out of the errors that need the person to do something first.
+pub fn way_out(code: str) -> Words {
+    if code == "identity_changed" {
+        return w(
+            "Ask them over another channel whether it is really them. Then compare emoji again with /verify @user:server, or accept the change with /trust @user:server.",
+            "Frage auf einem anderen Weg nach, ob das wirklich stimmt. Vergleiche dann noch einmal die Emoji mit /verify @user:server, oder nimm die Änderung an mit /trust @user:server.",
+        )
+    }
+    w(
+        "Verify it with another device of yours: /verify. Or leave with Ctrl-C and run `vena recover` with your recovery key. An account with neither starts over with `vena create-recovery --reset`. `vena key-sharing all` sends regardless, to devices nobody vouches for.",
+        "Verifiziere es mit einem anderen deiner Geräte: /verify. Oder beende Vena mit Strg-C und starte `vena recover` mit deinem Wiederherstellungsschlüssel. Ein Konto ohne beides fängt mit `vena create-recovery --reset` neu an. `vena key-sharing all` sendet trotzdem, an Geräte, für die niemand bürgt.",
+    )
+}

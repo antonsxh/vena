@@ -45,7 +45,7 @@ groups=(
     "errors conversation sending_twice inbox wait"
     "files many_processes killed_host rooms profile"
     "mcp mcp_limits recovery threads"
-    "listen tui spaces polls classic_sync"
+    "listen tui german spaces polls classic_sync"
     "verification moderation"
     "qr_verification sign_out"
     "unverified_senders"
