@@ -52,6 +52,7 @@ use tokio::{
 
 use crate::{
     error::{OpError, chain},
+    opened::Reader,
     packs::ROOM_PACKS,
     timeline, trust,
     verify::Flows,
@@ -126,6 +127,7 @@ pub struct Session {
     pub me: String,
     pub share_with_all: bool,
     pub flows: Flows,
+    pub reader: Reader,
     activity: Activity,
     sync: watch::Receiver<Sync>,
     /// Ends the wait of the sync, see `Source::next`.
@@ -389,6 +391,7 @@ impl Session {
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
         let flows = Flows::new(&client, events.clone());
+        let reader = Reader::default();
         let hurry = Arc::new(Notify::new());
         let task = tokio::spawn(keep_synced(
             client.clone(),
@@ -398,7 +401,7 @@ impl Session {
             events,
             hurry.clone(),
         ));
-        Arc::new(Self { client, me, share_with_all, flows, activity, sync, hurry, task })
+        Arc::new(Self { client, me, share_with_all, flows, reader, activity, sync, hurry, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.

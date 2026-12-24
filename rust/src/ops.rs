@@ -56,7 +56,7 @@ use tokio::{sync::broadcast, time::Instant};
 use crate::{
     error::{OpError, OpResult},
     host::Host,
-    opened::{fetch_keys, open_page},
+    opened::fetch_keys,
     packs,
     session::{Credentials, Session, room_name},
     timeline::{self, Item, Want},
@@ -1193,8 +1193,8 @@ async fn fetch(room: &Room, id: &EventId, policy: &Value) -> Result<Value, OpErr
 
 /// Messages up to `limit`, oldest first, and the token for the ones before them.
 async fn history(
+    s: &Session,
     room: &Room,
-    me: &str,
     limit: u64,
     before: Option<&str>,
     policy: &Value,
@@ -1209,19 +1209,19 @@ async fn history(
         request.from = from.take();
         request.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
         let page = room.client().send(request).await?;
-        let open = open_page(room, &page.chunk).await;
+        let open = s.reader.open(room, &page.chunk).await;
         events.extend(trust::sift(policy, trust::mark(room, &open).await, left_out));
         from = page.end.filter(|_| !page.chunk.is_empty());
         let count = events
             .iter()
-            .filter(|e| matches!(timeline::classify(e, me), Some(Item::Message(_))))
+            .filter(|e| matches!(timeline::classify(e, &s.me), Some(Item::Message(_))))
             .count();
         if from.is_none() || count as u64 >= limit {
             break;
         }
     }
     events.reverse();
-    Ok((timeline::fold(&events, me), from))
+    Ok((timeline::fold(&events, &s.me), from))
 }
 
 async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
@@ -1247,7 +1247,7 @@ async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
         }
         None => {
             let before = args.str("before");
-            history(&room, &s.me, limit, before, args.policy, &mut left_out).await?
+            history(s, &room, limit, before, args.policy, &mut left_out).await?
         }
     };
     count_polls(&room, &mut messages, &s.me, args.policy).await;
@@ -1275,8 +1275,7 @@ async fn unread_in(s: &Session, room: &Room, me: &UserId, args: &Args<'_>) -> Op
         read.extend(receipt.map(|(id, _)| id.to_string()));
     }
     let mut left_out = 0;
-    let (mut messages, _) =
-        history(room, &s.me, per_room, None, args.policy, &mut left_out).await?;
+    let (mut messages, _) = history(s, room, per_room, None, args.policy, &mut left_out).await?;
     let last_read = messages.iter().rposition(|m| {
         m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
     });
@@ -1339,8 +1338,7 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     if let Some(after) = args.event("after")? {
         let room = room.ok_or_else(|| OpError::invalid("`after` needs `room`"))?;
         // Read whole, because `after` may itself be a message that is left out.
-        let (messages, _) =
-            history(&room, &s.me, MAX_LIMIT, None, &Value::Null, &mut left_out).await?;
+        let (messages, _) = history(s, &room, MAX_LIMIT, None, &Value::Null, &mut left_out).await?;
         let open = trust::strict(args.policy) && !room.encryption_state().is_encrypted();
         let hidden = |message: &Value| {
             open || (trust::strict(args.policy) && message.get("unverified").is_some())
