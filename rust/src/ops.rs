@@ -25,8 +25,8 @@ use matrix_sdk::{
         reply::{EnforceThread, Reply},
     },
     ruma::{
-        EventId, OwnedDeviceId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId,
-        RoomOrAliasId, UInt,
+        EventId, OwnedDeviceId, OwnedEventId, OwnedServerName, OwnedTransactionId, OwnedUserId,
+        RoomAliasId, RoomId, RoomOrAliasId, UInt,
         api::client::{room::create_room, space::get_hierarchy, uiaa},
         assign,
         events::{
@@ -719,29 +719,75 @@ async fn parents(s: &Session) -> HashMap<String, Vec<String>> {
     out
 }
 
-async fn space(s: &Session, args: &Args<'_>) -> OpResult {
-    let space = args.room(s)?;
-    if !space.is_space() {
-        return Err(OpError::invalid("this room is not a space"));
+/// The servers a room can be reached through, by what its space says. They are what joining a room
+/// on another server needs.
+fn servers_of(children: &[Value]) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    for child in children {
+        let via = child["content"]["via"].as_array().into_iter().flatten();
+        let via: Vec<String> =
+            via.filter_map(Value::as_str).take(5).map(ToOwned::to_owned).collect();
+        if let Some(id) = child["state_key"].as_str().filter(|_| !via.is_empty()) {
+            out.insert(id.to_owned(), via);
+        }
     }
-    let mut request = get_hierarchy::v1::Request::new(space.room_id().to_owned());
+    out
+}
+
+async fn space(s: &Session, args: &Args<'_>) -> OpResult {
+    let name = args.need("room")?;
+    // A space inside another one can be looked into without joining it.
+    let (id, known) = match (<&RoomId>::try_from(name), resolve(s, name)) {
+        (_, Ok(room)) => (room.room_id().to_owned(), Some(room)),
+        (Ok(id), Err(_)) => (id.to_owned(), None),
+        (_, Err(error)) => return Err(error),
+    };
+    if !room_allowed(args.policy, id.as_str()) {
+        return Err(OpError::new(
+            "denied",
+            format!("`{name}` is outside the rooms this server may use"),
+        ));
+    }
+    let not_space = || OpError::invalid("this room is not a space");
+    if known.as_ref().is_some_and(|room| !room.is_space()) {
+        return Err(not_space());
+    }
+    let mut request = get_hierarchy::v1::Request::new(id.clone());
     request.max_depth = Some(UInt::from(1u8));
-    request.limit = UInt::try_from(args.limit(100)).ok();
+    // The space itself is one of the rooms the server counts.
+    request.limit = UInt::try_from(args.limit(100) + 1).ok();
     let answer = s.client.send(request).await?;
+    let own = answer.rooms.iter().find(|child| child.summary.room_id == id);
+    let own =
+        own.ok_or_else(|| OpError::new("not_found", "the server shows nothing of this space"))?;
+    if own.summary.room_type != Some(RoomType::Space) {
+        return Err(not_space());
+    }
+    let children: Vec<Value> =
+        own.children_state.iter().filter_map(|c| c.deserialize_as_unchecked().ok()).collect();
+    let servers = servers_of(&children);
     let mut rooms = Vec::new();
     for child in &answer.rooms {
         let room = &child.summary;
-        if room.room_id == space.room_id() || !room_allowed(args.policy, room.room_id.as_str()) {
+        if room.room_id == id || !room_allowed(args.policy, room.room_id.as_str()) {
             continue;
         }
-        let known = s.client.get_room(&room.room_id);
+        let state = s.client.get_room(&room.room_id).map(|r| r.state());
         rooms.push(json!({
             "room_id": room.room_id, "name": room.name, "topic": room.topic,
             "alias": room.canonical_alias, "members": room.num_joined_members,
-            "joined": known.is_some_and(|r| r.state() == RoomState::Joined),
+            "space": room.room_type == Some(RoomType::Space),
+            "joined": state == Some(RoomState::Joined), "invited": state == Some(RoomState::Invited),
+            "via": servers.get(room.room_id.as_str()).cloned().unwrap_or_default(),
         }));
     }
-    Ok(json!({ "space_id": space.room_id(), "name": room_name(&space).await, "rooms": rooms }))
+    let title = match &known {
+        Some(room) => room_name(room).await,
+        None => own.summary.name.clone().unwrap_or_else(|| id.to_string()),
+    };
+    Ok(
+        json!({ "space_id": id, "name": title, "rooms": rooms, "more": answer.next_batch.is_some() }),
+    )
 }
 
 async fn threads(s: &Session, args: &Args<'_>) -> OpResult {
@@ -1573,7 +1619,15 @@ async fn join(s: &Session, args: &Args<'_>) -> OpResult {
     args.unrestricted()?;
     let name = args.need("room")?;
     let room = match <&RoomOrAliasId>::try_from(name) {
-        Ok(id) => s.client.join_room_by_id_or_alias(id, &[]).await?,
+        Ok(id) => {
+            let mut servers = Vec::new();
+            for name in args.list("via") {
+                servers.push(OwnedServerName::try_from(name).map_err(|_| {
+                    OpError::invalid(format!("`via`: `{name}` is not a server name"))
+                })?);
+            }
+            s.client.join_room_by_id_or_alias(id, &servers).await?
+        }
         // An invitation can be accepted by the name it shows.
         Err(_) => {
             let room = args.room(s)?;
@@ -1623,6 +1677,18 @@ mod tests {
         let strict = json!({ "policy": { "verified": true } });
         assert!(!visible(&strict, &json!({ "room_id": "!a:hs", "proven": false })));
         assert!(visible(&strict, &json!({ "room_id": "!a:hs", "proven": true })));
+    }
+
+    #[test]
+    fn a_space_says_through_which_servers_its_rooms_are_reached() {
+        let children = [
+            json!({ "state_key": "!a:hs", "content": { "via": ["hs", 7, "other"] } }),
+            json!({ "state_key": "!gone:hs", "content": {} }),
+            json!({ "content": { "via": ["hs"] } }),
+        ];
+        let servers = servers_of(&children);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["!a:hs"], ["hs", "other"]);
     }
 
     #[test]

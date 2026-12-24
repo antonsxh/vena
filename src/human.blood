@@ -151,7 +151,7 @@ pub fn describe(op: str, data: str, n: Now) -> str {
     if op == "space" {
         for r in list_at(c, "rooms") {
             let room = cursor(r)
-            out.push(one_line("${text_at(room, "name")}  ${text_at(room, "room_id")}${if flag_at(room, "joined") { "  (joined)" } else { "" }}"))
+            out.push(one_line("${text_at(room, "name")}  ${text_at(room, "room_id")}${if flag_at(room, "space") { "  (space)" } else { "" }}${if flag_at(room, "joined") { "  (joined)" } else { "" }}"))
             out.push("\n")
         }
         return if out.is_empty() { "This space lists no rooms.\n" } else { out }

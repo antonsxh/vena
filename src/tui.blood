@@ -12,6 +12,8 @@ pub enum Msg {
     Bridge { json: str }
     Open { at: u64 }
     Pick { event: str }
+    /// An entry of the space browser.
+    Take { at: u64 }
     /// The frame with the place for a Sixel picture is on screen.
     Painted
 }
@@ -25,6 +27,21 @@ pub enum Pane {
     /// The threads of the room, by their first messages.
     Threads
     Pins
+    /// What is inside a space. Without an ID, the spaces the account is in.
+    Space { id: str, name: str }
+}
+
+/// A room or space in the space browser.
+pub struct Listed {
+    pub id: str
+    pub name: str
+    pub topic: str = ""
+    pub members: u64 = 0
+    pub space: bool = false
+    pub joined: bool = false
+    pub invited: bool = false
+    /// Servers to join it through.
+    pub via: Vec<str> = []
 }
 
 /// What Enter does with the text in the input.
@@ -119,6 +136,10 @@ pub struct Chat {
     pub focused: bool = true
     /// Title and text to notify the person with.
     pub notices: Vec<(str, str)> = []
+    /// The space browser: what the space holds, which entry is chosen, and the way here.
+    pub listed: Vec<Listed> = []
+    pub chosen: u64 = 0
+    pub way: Vec<Space> = []
     /// Messages as JSON, oldest first.
     pub messages: Vec<str> = []
     pub before: str = ""
@@ -150,6 +171,7 @@ priv fn Chat.place(c: Chat) -> str {
         .Thread { root } => "${c.open} $root",
         .Threads => "${c.open} threads",
         .Pins => "${c.open} pins",
+        .Space { id, .. } => "space $id",
     }
 }
 
@@ -224,6 +246,7 @@ priv fn Chat.source(c: Chat, before: str) -> (str, str) {
         .Thread { root } => ("messages", room_args(c.open, ",\"limit\":$HISTORY,\"thread\":${quote(root)}$more")),
         .Threads => ("threads", room_args(c.open, ",\"limit\":50$more")),
         .Pins => ("pins", room_args(c.open, ",\"limit\":50")),
+        .Space { id, .. } => ("space", room_args(id, ",\"limit\":200")),
     }
 }
 
@@ -235,7 +258,13 @@ priv fn Chat.load_older(mut c: Chat) {
 }
 
 priv fn Chat.reload(mut c: Chat) {
-    if c.open.is_empty() { return }
+    if c.pane is .Space { id, .. } {
+        if id.is_empty() {
+            c.listed = [Listed { id: s.id.clone(), name: s.name.clone(), space: true, joined: true } for s in c.spaces]
+            c.say(if c.listed.is_empty() { "You are in no space yet: /join #space:server" } else { SPACE_KEYS })
+            return
+        }
+    } else if c.open.is_empty() { return }
     let (op, args) = c.source("")
     c.outbox.push(Request { tag: "{\"op\":\"shown\",\"room\":${quote(c.place())}}", op, args })
 }
@@ -346,6 +375,8 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         if !flag_at(data, "logged_in") { c.warn("Not logged in. Leave with Ctrl-C and run: vena login @name:server") }
     } else if op == "rooms" {
         c.set_rooms(data)
+    } else if op == "shown" && room == c.place() && c.pane is .Space { .. } {
+        c.set_listed(data)
     } else if op == "shown" && room == c.place() {
         // Threads and pins come latest first, but are read like messages, latest last.
         c.messages = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else if c.pane == .Pins { upside_down(list_at(data, "messages")) } else { list_at(data, "messages") }
@@ -366,6 +397,8 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
             c.title = ""
             c.messages = []
         }
+        // What was joined from the space browser is shown as joined there.
+        if c.pane is .Space { .. } { c.reload() }
         c.list_rooms()
     } else if op == "react" || op == "edit" || op == "pin" || op == "unpin" || op == "redact" || op == "unreact" || op == "vote" || op == "end_poll" || op == "poll" {
         c.say("")
@@ -409,6 +442,8 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
         }
         c.messages.push(m)
         c.mark_read()
+    } else if c.pane is .Space { .. } {
+        // Asking the server for the space again with every message would be a lot for nothing.
     } else if here || (kind == "gap" && text_at(e, "room_id").is_empty()) {
         // Edits, reactions, deletions and gaps change what is already shown.
         c.reload()
@@ -633,6 +668,10 @@ priv fn Chat.back(mut c: Chat) {
         c.draft = .Message
         c.input.clear()
     } else if !c.input.is_empty() { c.input.clear()
+    } else if c.pane is .Space { .. } && !c.way.is_empty() {
+        let last = c.way.pop() ?? Space { id: "", name: "" }
+        c.enter_space(last.id, last.name)
+        return
     } else if c.pane != .Room { c.show(.Room)
     } else { return }
     c.sure = false
@@ -650,6 +689,7 @@ Keys
   Ctrl-C            quit
 
 Commands
+  /space [NAME]     look into a space and join its rooms
   /join ROOM   /leave   /dm @USER   /invite @USER   /topic TEXT
   /kick @USER   /ban @USER   /unban @USER
   /threads   /pins   /file PATH   /poll QUESTION | ANSWER | ANSWER
@@ -669,6 +709,9 @@ priv fn Chat.command(mut c: Chat, line: str) {
     if name == "/help" {
         c.panel = HELP.lines()
         c.say("Esc closes")
+        return
+    } else if name == "/space" {
+        c.browse(rest)
         return
     } else if name == "/account" && given {
         c.wanted_account = rest.clone()
@@ -713,7 +756,7 @@ priv fn Chat.thread_arg(c: Chat) -> str {
 pub fn Chat.submit_input(mut c: Chat) {
     let text = c.input.text().trim()
     if text.is_empty() {
-        c.open_room(c.selected)
+        if c.pane is .Space { .. } { c.take_listed(c.chosen) } else { c.open_room(c.selected) }
         return
     }
     let target = match c.draft {
@@ -730,7 +773,7 @@ pub fn Chat.submit_input(mut c: Chat) {
         c.command(text)
         // What was refused stays, to be corrected.
         if c.failed { return }
-    } else if c.pane == .Threads || c.pane == .Pins {
+    } else if c.pane == .Threads || c.pane == .Pins || c.pane is .Space { .. } {
         c.warn("Esc goes back to the room, where you can write")
         return
     } else if c.open.is_empty() {
@@ -793,6 +836,8 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
         } else { c.back() }
     } else if !c.pick.is_empty() && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
         c.on_pick_key(code)
+    } else if c.pane is .Space { .. } && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) {
+        if code == terminal.KEY_DOWN { if c.chosen + 1 < c.listed.len() { c.chosen += 1 } } else if c.chosen > 0 { c.chosen -= 1 }
     } else if code == terminal.KEY_UP {
         if c.selected > 0 { c.selected -= 1 }
     } else if code == terminal.KEY_DOWN {
@@ -905,7 +950,7 @@ pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
     let total = v.width()
     // On a narrow terminal the list gives way to the conversation once a room is open.
     let narrow = total < 70
-    let list = !narrow || c.open.is_empty()
+    let list = !narrow || (c.open.is_empty() && !(c.pane is .Space { .. }))
     let list_width: u16 = if narrow { total } else { ROOMS_WIDTH }
     let chat_width: u16 = if narrow { total } else { total - ROOMS_WIDTH }
     let body = if height > 1 { height - 1 } else { 1 }
@@ -956,12 +1001,17 @@ priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, hei
 priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16, left: u64) {
     v.col(tui.Box { width: .Fixed(width), height: .Fill, padding: .x(1), clip: true }) { mut v =>
         let inner = width.to_u64() - std.num.min(width.to_u64(), 2)
-        let title = if c.title.is_empty() { "vena" } else {
+        let title = if c.title.is_empty() && !(c.pane is .Space { .. }) { "vena" } else {
             match c.pane {
                 .Room => c.title.clone(),
                 .Thread { .. } => "${c.title} > Thread",
                 .Threads => "${c.title} > Threads",
                 .Pins => "${c.title} > Pinned",
+                .Space { name, .. } => {
+                    let names = [w.name.clone() for w in c.way]
+                    names.push(name.clone())
+                    std.text.join(names, " > ")
+                },
             }
         }
         v.text(ui.tokens.fit(title, inner, .Right), tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes })
@@ -981,6 +1031,7 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         } else if !c.panel.is_empty() {
             for i in 0..std.num.min(c.panel.len(), space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
             v.spacer(.Fixed(1), .Fill)
+        } else if c.pane is .Space { .. } { draw_listed(c, mut v, th, inner, space)
         } else { draw_messages(mut c, mut v, th, inner, space) }
         let drafting = match c.draft {
             .Message => "",
@@ -1097,6 +1148,100 @@ priv fn pixel(p: Picture, x: u64, y: u64) -> tui.Color {
     tui.Color.rgb(p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
 }
 
+const SPACE_KEYS: str = "Up, Down choose, Enter opens or joins, Esc back"
+
+priv fn Chat.set_listed(mut c: Chat, data: std.json.Cursor) {
+    c.listed = []
+    for text in list_at(data, "rooms") {
+        let r = cursor(text)
+        let (id, alias, name) = (text_at(r, "room_id"), text_at(r, "alias"), text_at(r, "name"))
+        c.listed.push(Listed {
+            name: one_line(if !name.is_empty() { name } else if !alias.is_empty() { alias } else { id.clone() })
+            topic: one_line(text_at(r, "topic"))
+            members: number_at(r, "members")
+            space: flag_at(r, "space")
+            joined: flag_at(r, "joined")
+            invited: flag_at(r, "invited")
+            via: [cursor(v).as_str() ?? "" for v in list_at(r, "via")]
+            id
+        })
+    }
+    c.chosen = std.num.min(c.chosen, c.listed.len() - std.num.min(c.listed.len(), 1))
+    c.say(if c.listed.is_empty() { "This space lists no rooms you can see" } else if flag_at(data, "more") { "Only the first are shown. $SPACE_KEYS" } else { SPACE_KEYS })
+}
+
+/// Opens the space browser: at a space given by name, at the chosen one, or at the list of them.
+priv fn Chat.browse(mut c: Chat, name: str) {
+    c.way = []
+    let wanted: Option<Space> = .None
+    for s in c.spaces {
+        if s.name == name || s.id == name || (name.is_empty() && s.id == c.space) { wanted = .Some(s.clone()) }
+    }
+    if wanted is .None && !name.is_empty() {
+        c.warn("You are in no space called $name")
+        return
+    }
+    let s = wanted ?? Space { id: "", name: "Spaces" }
+    c.enter_space(s.id, s.name)
+}
+
+priv fn Chat.enter_space(mut c: Chat, id: str, name: str) {
+    c.listed = []
+    c.chosen = 0
+    c.show(.Space { id: id.clone(), name: name.clone() })
+}
+
+/// Enter in the space browser: into a space, into a room, or join it.
+pub fn Chat.take_listed(mut c: Chat, at: u64) {
+    if at >= c.listed.len() { return }
+    c.chosen = at
+    let l = c.listed[at].clone()
+    if l.space && !l.invited {
+        if c.pane is .Space { id, name } { c.way.push(Space { id: id.clone(), name: name.clone() }) }
+        c.enter_space(l.id, l.name)
+    } else if l.joined {
+        for i in 0..c.all.len() {
+            if c.all[i].id == l.id {
+                c.space = ""
+                c.filter_rooms()
+                c.open_room(i)
+                return
+            }
+        }
+        c.warn("${l.name} is on its way. Try again in a moment")
+    } else {
+        let via = [quote(v) for v in l.via]
+        c.say("Joining ${l.name}")
+        c.ask("join", l.id, room_args(l.id, ",\"via\":[${std.text.join(via, ",")}]"))
+    }
+}
+
+/// One entry of the space browser in a line.
+pub fn listed_line(l: Listed, width: u64) -> str {
+    let mark = if l.space { ">" } else if l.joined { " " } else { "+" }
+    let state = if l.invited { "invited" } else if l.joined { "joined" } else if l.space { "space" } else { "" }
+    let members = if l.members > 0 { "${l.members}" } else { "" }
+    let end = " ${ui.tokens.fit(members, 6, .Right)} ${ui.tokens.fit(state, 7, .Right)}"
+    let room = width - std.num.min(width, end.len() + 2)
+    let text = if l.topic.is_empty() { l.name.clone() } else { "${l.name}  ${l.topic}" }
+    let shown = ui.tokens.fit(text, room, .Right)
+    "$mark $shown${std.text.repeat(" ", room - std.num.min(room, shown.str_width()))}$end"
+}
+
+priv fn draw_listed(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u64, space: u64) {
+    v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
+        let first = if c.chosen >= space { c.chosen + 1 - space } else { 0 }
+        for i in first..std.num.min(c.listed.len(), first + space) {
+            let l = c.listed[i]
+            let pen = if l.space { th.accent } else if l.joined { th.text } else { th.title }
+            v.box_keyed("listed-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if i == c.chosen { th.selected } else { th.base } }) { mut v =>
+                v_text(mut v, listed_line(l, inner), pen)
+                v.on_click(.Take(i))
+            }
+        }
+    }
+}
+
 /// Sends what is due: requests to the bridge, notifications to the terminal.
 pub fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdio } {
     let notices = std.mem.take(mut c.notices)
@@ -1180,6 +1325,7 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
                     .Bridge(json) => d.on_event_json(json),
                     .Open(at) => d.chats[d.at].open_room(at),
                     .Painted => d.chats[d.at].on_painted(),
+                    .Take(at) => d.chats[d.at].take_listed(at),
                     .Pick(event) => d.chats[d.at].pick_message(event),
                 }
                 d.flush(caps)

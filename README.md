@@ -127,7 +127,7 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
   <img src="assets/tui-picture.svg" alt="A photo of a sunset in the vena TUI, drawn with colored blocks" width="760">
 </p>
 
-- **Spaces:** Shift-Tab goes through them.
+- **Spaces:** Shift-Tab goes through them. `/space` looks inside one: rooms you have not joined are there too, Enter joins or opens them, and spaces inside spaces open the same way.
 - **Threads and pins:** `/threads` and `/pins` list them. Esc always goes one step back.
 - **Pictures** appear in the conversation: in full resolution in Kitty and Ghostty, as colored blocks in any other terminal with true color. `v` opens one large, and in terminals with Sixel (foot, WezTerm, iTerm2, Konsole, Windows Terminal) that is in full resolution too. `--no-images` leaves them out.
 - **Polls:** `/poll Lunch? | Soup | Salad` asks, and digits vote.

@@ -479,3 +479,72 @@ test "one account alone has no name on screen" {
     let d = Desk.new(["default"], Now { ms: 0, zone_s: 0 })
     assert d.chats[0].account.is_empty() && !screen(mut d.chats[0], 90, 12).contains("Ctrl-O")
 }
+
+const INSIDE: str = r#"{"rooms":[
+    {"room_id":"!sub","name":"Projects","space":true,"members":4,"via":["hs"]},
+    {"room_id":"!a","name":"Alpha","joined":true,"members":2},
+    {"room_id":"!new","name":"News\u001b[2J","topic":"what is new","members":17,"via":["hs","other"]}]}"#
+
+/// In the space `Work`, seen from the space browser.
+priv fn browsing() -> Chat {
+    let c = opened()
+    reply(mut c, "rooms", "", r#"{"rooms":[{"room_id":"!s","name":"Work","space":true,"state":"joined"},{"room_id":"!a","name":"Alpha","state":"joined"}]}"#)
+    let _ = c.input.insert("/space Work")
+    c.submit_input()
+    reply(mut c, "shown", "space !s", INSIDE)
+    c
+}
+
+test "the space browser shows what is not joined, too, and joins it" {
+    let c = browsing()
+    assert c.outbox[0].op == "space" && text_at(cursor(c.outbox[0].args), "room") == "!s"
+    let text = screen(mut c, 100, 14)
+    assert text.contains("> Projects") && text.contains("+ News") && text.contains("what is new") && text.contains("17")
+    assert !text.contains("\u{1b}")
+    key(mut c, terminal.KEY_DOWN)
+    key(mut c, terminal.KEY_DOWN)
+    key(mut c, terminal.KEY_DOWN)
+    let _ = asked(mut c)
+    key(mut c, terminal.KEY_ENTER)
+    assert c.outbox[0].op == "join" && text_at(sent(mut c), "room") == "!new" && list_at(sent(mut c), "via") == ["\"hs\"", "\"other\""]
+    let _ = asked(mut c)
+    reply(mut c, "join", "!new", "{}")
+    assert asked(mut c) == ["space", "rooms"]
+}
+
+test "spaces inside spaces open one by one, and Esc goes the same way back" {
+    let c = browsing()
+    key(mut c, terminal.KEY_ENTER)
+    assert text_at(sent(mut c), "room") == "!sub" && c.listed.is_empty()
+    assert screen(mut c, 100, 14).contains("Work > Projects")
+    // An answer for the outer space comes too late.
+    reply(mut c, "shown", "space !s", INSIDE)
+    assert c.listed.is_empty()
+    key(mut c, terminal.KEY_ESCAPE)
+    assert text_at(sent(mut c), "room") == "!s"
+    key(mut c, terminal.KEY_ESCAPE)
+    assert c.pane == .Room && text_at(sent(mut c), "room") == "!a"
+}
+
+test "a joined room opens from the space browser, and typing there sends nothing" {
+    let c = browsing()
+    let _ = asked(mut c)
+    let _ = c.input.insert("hello")
+    c.submit_input()
+    assert c.failed && c.outbox.is_empty()
+    c.input.clear()
+    c.take_listed(1)
+    assert c.pane == .Room && c.open == "!a"
+}
+
+test "/space alone lists the spaces" {
+    let c = browsing()
+    c.input.clear()
+    let _ = asked(mut c)
+    let _ = c.input.insert("/space")
+    c.submit_input()
+    assert c.outbox.is_empty() && c.listed.len() == 1 && c.listed[0].name == "Work"
+    let _ = c.input.insert("/space Nowhere")
+    c.submit_input()
+    assert c.failed
+}

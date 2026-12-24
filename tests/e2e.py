@@ -498,6 +498,33 @@ def test_spaces(a, b, room):
     assert parents[room] == [space]
     a.ok("space-remove", space, room)
     assert a.ok("space", space)["rooms"] == []
+    a.fails("invalid_args", 2, "space", room)
+
+    # A space in a space, with a room that the other one has not joined.
+    tag = uuid.uuid4().hex[:6]
+    inner = a.ok("create", "--name", f"inner{tag}", "--space", "--public")["room_id"]
+    lounge = a.ok("create", "--name", f"lounge{tag}", "--public")["room_id"]
+    outer = a.ok("create", "--name", f"outer{tag}", "--space", "--public")["room_id"]
+    a.ok("space-add", outer, inner)
+    a.ok("space-add", inner, lounge)
+    b.ok("join", outer)
+    found = b.ok("space", outer)["rooms"]
+    assert [(r["room_id"], r["space"], r["joined"], r["via"]) for r in found] == [(inner, True, False, ["localhost"])], found
+    found = b.ok("space", inner)
+    assert found["name"] == f"inner{tag}" and [(r["room_id"], r["joined"]) for r in found["rooms"]] == [(lounge, False)]
+    s = Screen(b)
+    s.until("Up and Down")
+    s.type(f"/space outer{tag}\r")
+    s.until(f"inner{tag}")
+    s.type("\r")
+    s.until(f"lounge{tag}")
+    s.type("\r")
+    s.until("joined")
+    assert s.quit() == 0
+    assert b.ok("room", lounge)["state"] == "joined"
+    b.ok("leave", lounge)
+    assert b.ok("join", lounge, "--via", "localhost")["room_id"] == lounge
+    b.fails("invalid_args", 2, "join", lounge, "--via", "not a server")
 
 
 def test_verification(a, b, room):

@@ -292,7 +292,7 @@ pub fn ops() -> Vec<Op> {
             help: "Join a room or accept an invitation."
             effect: .Write
             idempotent: true
-            params: [room_arg()]
+            params: [room_arg(), opt("via", .List, "Server to reach the room through, as `space` gives them; needed for a room ID on another server")]
         },
         Op {
             name: "leave"
@@ -334,7 +334,7 @@ pub fn ops() -> Vec<Op> {
         },
         Op {
             name: "space"
-            help: "List the rooms of a space, joined or not."
+            help: "List the rooms and spaces inside a space, joined or not. A space inside it can be listed by its ID without joining it."
             effect: .Read
             params: [Param { name: "room", kind: .Text, help: "The space: ID, #alias or exact name", required: true, positional: true }, limit_opt("rooms")]
         },
