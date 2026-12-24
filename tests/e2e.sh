@@ -7,8 +7,9 @@ port=${PORT:-8118}
 url=http://localhost:$port
 work=$(mktemp -d "${TMPDIR:-/tmp}/vena-hs-XXXXXX")
 
-synapse_homeserver --server-name localhost --config-path "$work/hs.yaml" --data-directory "$work" \
-    --generate-config --report-stats=no >"$work/setup.log" 2>&1 || { cat "$work/setup.log"; exit 1; }
+# From its own folder, because Synapse writes its log to the current one.
+(cd "$work" && synapse_homeserver --server-name localhost --config-path "$work/hs.yaml" --data-directory "$work" \
+    --generate-config --report-stats=no) >"$work/setup.log" 2>&1 || { cat "$work/setup.log"; exit 1; }
 sed -i "s/port: 8008/port: $port/" "$work/hs.yaml"
 cat >>"$work/hs.yaml" <<'LIMITS'
 
