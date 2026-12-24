@@ -194,7 +194,7 @@ class GomuksServer:
         """Waits for the sync that brings the rooms."""
         seen = set()
         while len(seen) < wanted:
-            _, line = self.lines.until("sync_complete")
+            _, line = self.lines.until("sync_complete", 300)
             seen.update(json.loads(line.split(b":", 1)[1] if line.startswith(b"data:") else line)["data"].get("rooms") or {})
 
     def listen(self):

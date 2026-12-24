@@ -14,7 +14,6 @@ from drive import Failed, Lines, cpu_of, disk_of, memory_of, switches_of, tree
 from seed import PASSWORD, PORT, Served, Synapse, User, build, sentence
 
 HZ = os.sysconf("SC_CLK_TCK")
-CORES = os.cpu_count()
 
 
 def busy():
@@ -124,16 +123,39 @@ class Bench:
         shown = " ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in values.items())
         print(f"  {part:9} {client:18} {shown}", file=sys.stderr, flush=True)
 
-    def measured(self, part, client, work, tries=3):
-        """Runs `work`, which returns its cost, again while others use much of the machine."""
-        mine = lambda: cpu_of([self.world.server.p.pid, *tree(self.world.talker.running.pid)]) + time.process_time()
+    def watch(self):
+        """Starts to look at what others do with the machine. The function returned says how many
+        processors they kept busy since; `mine` is what the measured program took itself."""
+        def ours():
+            return cpu_of([self.world.server.p.pid, *tree(self.world.talker.running.pid)]) + time.process_time()
+        began, everybody, own = time.perf_counter(), busy(), ours()
+        return lambda mine=0.0: max(0.0, (busy() - everybody - (ours() - own) - mine) / (time.perf_counter() - began))
+
+    def calm(self):
+        """Waits for a quiet second, but not for ever."""
+        for _ in range(self.o.patience):
+            others = self.watch()
+            time.sleep(1)
+            if others() < self.o.noise:
+                return
+
+    def undisturbed(self, work, tries=3):
+        """Runs `work` again while others are in the way. It returns the processor time the measured
+        programs took, and what to do with the result. A run that stays disturbed is marked."""
         for attempt in range(tries):
-            began, everybody, ours = time.perf_counter(), busy(), mine()
+            self.calm()
+            others = self.watch()
+            mine, keep = work()
+            others = others(mine)
+            if others < self.o.noise or attempt == tries - 1:
+                return keep(others=round(others, 2), disturbed=others >= self.o.noise)
+
+    def measured(self, part, client, work):
+        """`work` returns its cost, and more to write down."""
+        def once():
             cost, more = work()
-            others = (busy() - everybody - (mine() - ours) - cost["cpu"]) / (time.perf_counter() - began)
-            if others < CORES * self.o.noise or attempt == tries - 1:
-                break
-        self.note(part, client, **cost, **more, others=round(max(0, others), 2))
+            return cost["cpu"], lambda **noise: self.note(part, client, **cost, **more, **noise)
+        self.undisturbed(once)
 
     def rounds(self, runs, *jobs):
         """Every job once a round, in an order drawn anew each time."""
@@ -176,9 +198,14 @@ class Bench:
             limit = 400 if self.o.account == "small" else 1000
             for again in ["old", "old again"]:
                 pid = [server.running.pid]
-                began, cpu = time.perf_counter(), cpu_of(pid)
+                self.calm()
+                others, began, cpu = self.watch(), time.perf_counter(), cpu_of(pid)
                 server.read(self.world.history, limit)
-                self.note(again, client.name, wall=time.perf_counter() - began, cpu=cpu_of(pid) - cpu, peak=memory_of(pid)["peak"], messages=limit)
+                wall, used = time.perf_counter() - began, cpu_of(pid) - cpu
+                # It cannot be repeated on this device, whose keys are there now.
+                noise = others(used)
+                self.note(again, client.name, wall=wall, cpu=used, peak=memory_of(pid)["peak"], messages=limit,
+                          others=round(noise, 2), disturbed=noise >= self.o.noise)
         finally:
             server.stop()
 
@@ -296,9 +323,9 @@ class Bench:
         and for the terminals from the Enter key to the server."""
         count = 15
 
-        def note(client, part, delays):
+        def note(client, part, delays, noise):
             for delay in delays:
-                self.note(part, client.name, wall=delay)
+                self.note(part, client.name, wall=delay, **noise)
 
         def pause():
             time.sleep(self.dice.uniform(0.2, 0.5))
@@ -323,8 +350,12 @@ class Bench:
                         pause()
                         text, sent = self.world.say()
                         delays.append(it.lines.until(text)[0] - sent)
-                    note(client, part, delays)
-                    self.note(part + " cpu", client.name, cpu=(cpu_of(tree(running.pid)) - cpu) / count)
+                    used = cpu_of(tree(running.pid)) - cpu
+
+                    def keep(**noise):
+                        note(client, part, delays, noise)
+                        self.note(part + " cpu", client.name, cpu=used / count, **noise)
+                    return used, keep
                 finally:
                     it.stop()
             return job
@@ -342,7 +373,7 @@ class Bench:
                 try:
                     text, _ = self.world.say()
                     t.until(text)
-                    delays, sends = [], []
+                    delays, sends, cpu = [], [], cpu_of(tree(t.pid))
                     for _ in range(count):
                         t.rest_for(self.dice.uniform(0.2, 0.5))
                         text = self.world.marker()
@@ -357,15 +388,18 @@ class Bench:
                         began = time.time()
                         t.type("\r")
                         sends.append(self.world.heard(text, t) - began)
-                    note(client, "receive tui", delays)
-                    note(client, "send tui", sends)
+
+                    def keep(**noise):
+                        note(client, "receive tui", delays, noise)
+                        note(client, "send tui", sends, noise)
+                    return cpu_of(tree(t.pid)) - cpu, keep
                 finally:
                     t.stop()
             return job
         jobs = [lines(c, "receive http", serving(c)) for c in self.clients if hasattr(c, "serve")]
         jobs += [lines(c, "receive listen", c.listen) for c in self.clients if hasattr(c, "listen")]
         jobs += [terminal(c) for c in self.clients if hasattr(c, "tui")]
-        self.rounds(max(1, self.o.runs // 3), *jobs)
+        self.rounds(max(1, self.o.runs // 3), *[lambda job=job: self.undisturbed(job) for job in jobs])
 
     def idle(self):
         """A minute in which nothing happens on the server. Programs that hold different devices are
@@ -387,7 +421,7 @@ class Bench:
                   + [(c.name, "idle listen", c.listen) for c in self.clients if isinstance(c, Commander)],
                   [(c.name, "idle tui", lambda c=c: c.tui(self.world.history)) for c in self.clients if hasattr(c, "tui")],
                   [(c.name, "idle mcp", lambda c=c: VenaMcp(c), used) for c in self.venas]]
-        for shift in shifts:
+        def watched(shift):
             running = []
             try:
                 for job in shift:
@@ -405,14 +439,19 @@ class Bench:
                 began = time.perf_counter()
                 rest(self.o.idle)
                 took = time.perf_counter() - began
+                found, total = [], 0
                 for name, part, _, pid in running:
                     pids = tree(pid)
                     cpu, waking = cpu_of(pids) - before[pid][0], switches_of(pids)
                     wakes = sum(n - before[pid][1].get(task, 0) for task, n in waking.items())
-                    self.note(part, name, cpu=cpu / took, wakeups=wakes / took, **memory_of(pids), threads=len(waking), processes=len(pids))
+                    total += cpu
+                    found.append((part, name, {"cpu": cpu / took, "wakeups": wakes / took, **memory_of(pids), "threads": len(waking), "processes": len(pids)}))
+                return total, lambda **noise: [self.note(part, name, **values, **noise) for part, name, values in found]
             finally:
                 for _, _, it, _ in running:
                     it.stop()
+        for shift in shifts:
+            self.undisturbed(lambda: watched(shift))
 
     def disk(self):
         for c in self.clients:
@@ -452,7 +491,8 @@ def main():
     p.add_argument("--runs", type=int, default=7)
     p.add_argument("--logins", type=int, default=5)
     p.add_argument("--idle", type=int, default=60, help="seconds")
-    p.add_argument("--noise", type=float, default=0.25, help="repeat what was measured while others used more than this part of the machine")
+    p.add_argument("--noise", type=float, default=2, help="repeat what was measured while others kept more than so many processors busy")
+    p.add_argument("--patience", type=int, default=60, help="seconds to wait for a quiet moment before each measurement")
     o = p.parse_args()
     if len(str(Path(o.work).resolve())) > 50:
         raise SystemExit("WORK needs a shorter path: processes of Vena share an account through a socket in its folder")
