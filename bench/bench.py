@@ -347,7 +347,8 @@ class Bench:
                         t.rest_for(self.dice.uniform(0.2, 0.5))
                         text = self.world.marker()
                         self.world.talker.do("send", room=self.world.history, body=text, format="plain")
-                        seen = time.time() + t.until(text) - time.perf_counter()
+                        shown = t.until(text)
+                        seen = time.time() - (time.perf_counter() - shown)
                         delays.append(seen - self.world.heard(text))
                     for _ in range(count):
                         text = self.world.marker()
