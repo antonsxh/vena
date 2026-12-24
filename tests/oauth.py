@@ -44,19 +44,26 @@ assert code == 0 or "--oauth" in error["error"].get("hint", ""), error
 if code == 0:
     vena("logout")
 
-login = subprocess.Popen([BIN, "--home", HOME, "login", "--oauth", "--homeserver", SERVER], text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-step = json.loads(login.stderr.readline())
-assert step["type"] == "login" and step["url"].startswith(ACCOUNTS) and step["qr"], step
-confirm(step["url"], step["code"])
-try:
-    out, err = login.communicate(timeout=30)
-except subprocess.TimeoutExpired:
-    login.kill()
-    sys.exit(f"the login was never confirmed; the browser went: {trail}")
-assert login.returncode == 0, (out, err, trail)
-status = json.loads(out)
-assert status["logged_in"] and status["user_id"] == f"@{USER}:localhost" and status["synced"], status
+def log_in(*options):
+    """Logs in with a person at the browser, and returns the first step shown and the outcome."""
+    login = subprocess.Popen([BIN, "--home", HOME, "login", "--oauth", *options, "--homeserver", SERVER], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    step = json.loads(login.stderr.readline())
+    assert step["type"] == "login" and step["url"].startswith(ACCOUNTS), step
+    confirm(step["url"], step.get("code"))
+    try:
+        out, err = login.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        login.kill()
+        sys.exit(f"the login was never confirmed; the browser went: {trail}")
+    assert login.returncode == 0, (out, err, trail)
+    status = json.loads(out)
+    assert status["logged_in"] and status["user_id"] == f"@{USER}:localhost" and status["synced"], status
+    return step
+
+
+step = log_in()
+assert step["kind"] == "oauth" and step["qr"], step
 
 saved = json.loads(Path(HOME, "session.json").read_text())
 assert saved["oauth"]["refresh_token"] and "session" not in saved
@@ -78,5 +85,16 @@ assert (code, error["error"]["code"]) == (4, "not_found"), error
 code, answer = vena("logout")
 assert code == 0, answer
 assert not list(Path(HOME).glob("store-*")) and not Path(HOME, "session.json").exists()
+print("ok    oauth with a code")
+
+# The browser comes back to a port of vena's own. It is the same browser, so it knows the person already.
+step = log_in("--browser")
+assert step["kind"] == "browser" and "code" not in step, step
+assert "127.0.0.1" in trail[-1][0] or "[::1]" in trail[-1][0], trail[-1]
+# A new device of an account that has one already: it has to be verified before it writes.
+assert vena("send", room, "too early")[1]["error"]["code"] == "device_not_verified"
+code, error = vena("login", "--browser")
+assert (code, error["error"]["code"]) == (2, "invalid_args"), error
+assert vena("logout")[0] == 0
 shutil.rmtree(HOME)
-print("ok    oauth")
+print("ok    oauth through a browser here")

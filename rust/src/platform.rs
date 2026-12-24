@@ -3,6 +3,8 @@
 
 use std::{fs::OpenOptions, io, path::Path};
 
+use tokio::io::AsyncReadExt;
+
 /// Reserves a file for its owner. On Windows the folder decides: the default one lies in the
 /// user's profile, which others cannot read.
 pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
@@ -58,7 +60,7 @@ mod local {
     use std::{io, io::Write, path::Path, time::Duration};
 
     use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite},
+        io::{AsyncRead, AsyncWrite},
         net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
         time::{sleep, timeout},
     };
@@ -122,8 +124,14 @@ mod local {
     /// Waits until the other side has read what was written, where closing would discard it.
     pub async fn delivered(mut stream: Stream) {
         // The caller hangs up once it has its line.
-        let _ = timeout(Duration::from_secs(10), stream.read(&mut [0; 1])).await;
+        let _ = timeout(Duration::from_secs(10), super::hung_up(&mut stream)).await;
     }
+}
+
+/// Waits until a caller that has nothing more to say hangs up. Asking whether the stream is readable
+/// is not enough: that may be answered with yes too early.
+pub async fn hung_up(stream: &mut Stream) {
+    let _ = stream.read(&mut [0; 1]).await;
 }
 
 pub use local::{Listener, Stream, connect, delivered};
@@ -173,6 +181,17 @@ mod tests {
         }
         host.abort();
         let _ = host.await;
+        let _ = std::fs::remove_file(&path);
+
+        // A caller that gives up is noticed, one that waits is not taken for it.
+        let mut listener = Listener::bind(&path).unwrap();
+        let (caller, served) = tokio::join!(connect(&path), listener.accept());
+        let (caller, mut served) = (caller.unwrap(), served.unwrap());
+        let moment = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(moment, hung_up(&mut served)).await.is_err());
+        drop(caller);
+        tokio::time::timeout(moment * 50, hung_up(&mut served)).await.unwrap();
+        drop((served, listener));
         assert!(connect(&path).await.is_err(), "nobody answers for a host that is gone");
         std::fs::remove_dir_all(&folder).unwrap();
     }

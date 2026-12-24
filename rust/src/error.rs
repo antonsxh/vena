@@ -1,5 +1,7 @@
 //! The one error shape every operation returns: a stable code, a message and a hint.
 
+use matrix_sdk::encryption::OlmError;
+use matrix_sdk_base::crypto::SessionRecipientCollectionError;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -9,6 +11,9 @@ pub struct OpError {
     pub hint: Option<String>,
     pub details: Option<Value>,
 }
+
+/// The ways out of an unverified device.
+const UNLOCK: &str = "`vena recover` with your recovery key, or `vena verify` with another device of yours. An account without a recovery key and without another device starts over with `vena create-recovery --reset`. `vena key-sharing all` sends regardless, to devices nobody vouches for";
 
 pub type OpResult = Result<Value, OpError>;
 
@@ -33,6 +38,14 @@ impl OpError {
 
     pub fn not_logged_in() -> Self {
         Self::new("not_logged_in", "no Matrix account is logged in").hint("run `vena login`")
+    }
+
+    pub fn device_not_verified() -> Self {
+        Self::new(
+            "device_not_verified",
+            "this device is not verified, so it cannot send encrypted messages",
+        )
+        .hint(UNLOCK)
     }
 
     pub fn closing() -> Self {
@@ -93,10 +106,28 @@ impl From<matrix_sdk::Error> for OpError {
                 result
             };
         }
+        if let matrix_sdk::Error::OlmError(e) = &error
+            && let OlmError::SessionRecipientCollectionError(problem) = &**e
+        {
+            return no_keys_shared(problem);
+        }
         match &error {
             matrix_sdk::Error::Http(_) => Self::new("network", chain(&error)),
             _ => Self::new("internal", chain(&error)),
         }
+    }
+}
+
+/// Sending stopped before anything left, because of who would have been able to read or trust it.
+fn no_keys_shared(problem: &SessionRecipientCollectionError) -> OpError {
+    match problem {
+        SessionRecipientCollectionError::VerifiedUserChangedIdentity(users) => OpError::new(
+            "identity_changed",
+            "someone you verified has a new encryption identity, so nothing was sent",
+        )
+        .hint("compare emoji again with `vena verify @user:server`, or accept the change with `vena trust @user:server` after checking with them")
+        .details(json!({ "users": users })),
+        _ => OpError::device_not_verified(),
     }
 }
 
@@ -129,7 +160,8 @@ pub fn chain(error: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::code_for;
+    use super::{OpError, code_for, no_keys_shared};
+    use matrix_sdk_base::crypto::SessionRecipientCollectionError as Problem;
 
     #[test]
     fn homeserver_answers_map_to_codes() {
@@ -139,5 +171,24 @@ mod tests {
         assert_eq!(code_for(404, "M_NOT_FOUND"), "not_found");
         assert_eq!(code_for(400, "M_BAD_JSON"), "invalid_args");
         assert_eq!(code_for(502, ""), "server");
+    }
+
+    #[test]
+    fn an_unverified_device_is_told_every_way_out() {
+        let error = no_keys_shared(&Problem::SendingFromUnverifiedDevice);
+        assert_eq!(error.code, "device_not_verified");
+        assert_eq!(no_keys_shared(&Problem::CrossSigningNotSetup).code, "device_not_verified");
+        let hint = OpError::device_not_verified().hint.unwrap();
+        for way in
+            ["vena recover`", "vena verify`", "vena create-recovery", "vena key-sharing all`"]
+        {
+            assert!(hint.contains(way), "{way}");
+        }
+        let user = "@a:hs".try_into().unwrap();
+        let error = no_keys_shared(&Problem::VerifiedUserChangedIdentity(vec![user]));
+        assert_eq!(
+            (error.code, &error.details.unwrap()["users"][0]),
+            ("identity_changed", &serde_json::json!("@a:hs"))
+        );
     }
 }

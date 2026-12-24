@@ -1,0 +1,91 @@
+/// The accounts of the TUI. Each has a `Chat` of its own, which knows nothing of the others; one of
+/// them is on screen.
+namespace vena
+
+pub struct Desk {
+    pub chats: Vec<Chat>
+    pub at: u64 = 0
+}
+
+/// Pictures are numbered from here on for each account, because they all go to one terminal.
+const PICTURE_NUMBERS: u32 = 100_000
+
+pub fn Desk.new(names: Vec<str>, now: Now, lang: Lang = .En) -> Desk {
+    let d = Desk { chats: [] }
+    for i in 0..names.len() {
+        let c = Chat.new(now, lang)
+        // One account alone needs no name.
+        if names.len() > 1 { c.account = names[i].clone() }
+        c.shown = i == 0
+        c.sent_pictures = i.to_u32() * PICTURE_NUMBERS
+        d.chats.push(move c)
+    }
+    d.sum_up()
+    d
+}
+
+/// Something from the bridge, for the account it names.
+pub fn Desk.on_event_json(mut d: Desk, json: str) {
+    let account = text_at(cursor(json), "account")
+    for i in 0..d.chats.len() {
+        if d.chats.len() == 1 || d.chats[i].account == account { d.chats[i].on_event_json(json) }
+    }
+    d.sum_up()
+}
+
+pub fn Desk.go_to(mut d: Desk, at: u64) {
+    if at >= d.chats.len() || at == d.at { return }
+    // A picture over the pane belongs to the account that is leaving the screen.
+    d.chats[d.at].view = ""
+    d.chats[d.at].shown = false
+    d.at = at
+    d.chats[at].shown = true
+    d.chats[at].mark_read()
+    d.sum_up()
+}
+
+pub fn Desk.on_key(mut d: Desk, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if ev is terminal.Event.Focus { gained } {
+        for c in mut d.chats { c.focused = gained }
+        return .None
+    }
+    if d.chats.len() > 1 && tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) {
+        d.go_to((d.at + 1) % d.chats.len())
+        return .Redraw
+    }
+    let action = d.chats[d.at].on_key(ev, rx)
+    let wanted = std.mem.take(mut d.chats[d.at].wanted_account)
+    if !wanted.is_empty() { d.find(wanted) }
+    d.sum_up()
+    action
+}
+
+/// What `/account NAME` asks for.
+priv fn Desk.find(mut d: Desk, name: str) {
+    let names: Vec<str> = []
+    for i in 0..d.chats.len() {
+        if d.chats[i].account == name {
+            d.go_to(i)
+            return
+        }
+        names.push(d.chats[i].account.clone())
+    }
+    d.chats[d.at].warn(w("There is no account $name here, only ${std.text.join(names, ", ")}", "Hier gibt es kein Konto $name, nur ${std.text.join(names, ", ")}"))
+}
+
+/// Tells the account on screen what goes on in the others.
+priv fn Desk.sum_up(mut d: Desk) {
+    let parts: Vec<str> = []
+    for i in 0..d.chats.len() {
+        if i == d.at { continue }
+        let unread: u64 = 0
+        for r in d.chats[i].all { unread += r.unread }
+        let asks = if d.chats[i].verifying is .Some(_) { w(" wants you", " braucht dich").of(d.chats[i].lang) } else if unread > 0 { " $unread" } else { "" }
+        parts.push("${d.chats[i].account}$asks")
+    }
+    d.chats[d.at].others = std.text.join(parts, ", ")
+}
+
+pub fn Desk.flush(mut d: Desk, caps: terminal.Caps) needs { Bridge, std.sys.Stdio } {
+    for c in mut d.chats { c.flush(caps) }
+}

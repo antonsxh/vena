@@ -29,34 +29,6 @@ pub fn now() -> Now needs { std.sys.Clock } {
     Now { ms: (t.ns / 1_000_000).to_u64(), zone_s: zone }
 }
 
-/// What a message says, with files and unreadable messages described.
-pub fn body_of(m: std.json.Cursor) -> str {
-    let kind = text_at(m, "type")
-    if kind == "undecryptable" { return "[cannot be decrypted yet]" }
-    let body = text_at(m, "body")
-    let media = m.get_field("media") ?? .None
-    if media is .Some(file) {
-        let name = text_at(file, "filename")
-        return if body == name || body.is_empty() { "[$kind: $name]" } else { "[$kind: $name] $body" }
-    }
-    let poll = m.get_field("poll") ?? .None
-    if poll is .Some(p) { return poll_text(body, p) }
-    if kind == "emote" { "* $body" } else { body }
-}
-
-/// A poll in lines: the question, then each answer with its number and votes.
-pub fn poll_text(question: str, p: std.json.Cursor) -> str {
-    let out = "Poll: $question${if flag_at(p, "ended") { " (ended)" } else { "" }}"
-    let n: u64 = 0
-    for text in list_at(p, "answers") {
-        let a = cursor(text)
-        n += 1
-        let votes = if raw_at(a, "votes") == "null" { "" } else { "  ${number_at(a, "votes")}" }
-        out.push("\n  $n. ${text_at(a, "text")}$votes${if flag_at(a, "mine") { "  (you)" } else { "" }}")
-    }
-    out
-}
-
 pub fn message_line(m: std.json.Cursor, n: Now) -> str {
     let marks = ""
     if flag_at(m, "edited") { marks.push(" (edited)") }
@@ -72,7 +44,10 @@ pub fn message_line(m: std.json.Cursor, n: Now) -> str {
         }
     }
     let head = "${when(number_at(m, "ts"), n.ms, n.zone_s)}  ${text_at(m, "sender")}"
-    safe("$head  ${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
+    // Before the text, so that nobody reads one without the other.
+    let doubt = doubt_of(m)
+    let warning = if doubt.is_empty() { "" } else { "UNVERIFIED: $doubt\n    " }
+    safe("$head  $warning${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
 }
 
 pub fn room_line(r: std.json.Cursor) -> str {
@@ -84,13 +59,6 @@ pub fn room_line(r: std.json.Cursor) -> str {
     if mentions > 0 { marks.push(", $mentions mentions") }
     if !flag_at(r, "encrypted") { marks.push("  not encrypted") }
     "${one_line(text_at(r, "name"))}$marks\n    ${one_line(text_at(r, "room_id"))}\n"
-}
-
-pub fn device_line(d: std.json.Cursor, n: Now) -> str {
-    let marks = if !flag_at(d, "encryption") { "no encryption" } else if flag_at(d, "verified") { "verified" } else { "NOT verified" }
-    let seen = number_at(d, "last_seen")
-    let last = if seen > 0 { "  last seen ${when(seen, n.ms, n.zone_s)}" } else { "" }
-    one_line("${text_at(d, "device_id")}  $marks  ${text_at(d, "name")}$last${if flag_at(d, "current") { "  (this one)" } else { "" }}")
 }
 
 /// The answer of `op` for a terminal.
@@ -133,10 +101,24 @@ pub fn describe(op: str, data: str, n: Now) -> str {
     if op == "space" {
         for r in list_at(c, "rooms") {
             let room = cursor(r)
-            out.push(one_line("${text_at(room, "name")}  ${text_at(room, "room_id")}${if flag_at(room, "joined") { "  (joined)" } else { "" }}"))
+            out.push(one_line("${text_at(room, "name")}  ${text_at(room, "room_id")}${if flag_at(room, "space") { "  (space)" } else { "" }}${if flag_at(room, "joined") { "  (joined)" } else { "" }}"))
             out.push("\n")
         }
         return if out.is_empty() { "This space lists no rooms.\n" } else { out }
+    }
+    if op == "packs" {
+        for text in list_at(c, "packs") {
+            let pack = cursor(text)
+            out.push(one_line("${text_at(pack, "name")}  ${text_at(pack, "pack")}${if flag_at(pack, "enabled") { "  (enabled everywhere)" } else { "" }}"))
+            out.push("\n")
+            for each in list_at(pack, "images") {
+                let image = cursor(each)
+                let uses = if !flag_at(image, "sticker") { "  (emoji)" } else if !flag_at(image, "emoji") { "  (sticker)" } else { "" }
+                out.push(one_line("    ${text_at(image, "shortcode")}  ${text_at(image, "body")}$uses"))
+                out.push("\n")
+            }
+        }
+        return if out.is_empty() { "No packs here.\n" } else { out }
     }
     if op == "members" {
         for m in list_at(c, "members") {
@@ -146,11 +128,15 @@ pub fn describe(op: str, data: str, n: Now) -> str {
         }
         return out
     }
+    if op == "status" {
+        let warning = c.get_field("warning") ?? .None
+        if warning is .Some(w) { out.push("WARNING: ${one_line(text_at(w, "message"))}.\n  ${one_line(text_at(w, "hint"))}\n") }
+    }
     // Everything else is a small record: one field a line.
     let fields = c
     while (fields.next_field() ?? .None) is .Some(f) {
         let kind = f.value.kind() ?? .Null
-        if kind == .Null { continue }
+        if kind == .Null || (op == "status" && (f.key_str() ?? "") == "warning") { continue }
         let raw = raw_text(f.value)
         let shown = if kind == .Str { f.value.as_str() ?? raw } else { raw }
         out.push(one_line("${f.key_str() ?? "?"}: $shown"))

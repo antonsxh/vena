@@ -9,7 +9,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -101,18 +100,28 @@ enum Link {
     There(Stream),
 }
 
-/// This process's view of the account, whether it hosts it or not.
+/// This process's view of one account, whether it hosts it or not.
 pub struct Engine {
+    /// What this process calls the account. Its live events carry it.
+    name: String,
     data_dir: PathBuf,
     host: Mutex<Option<Arc<Host>>>,
-    events: mpsc::Sender<Value>,
     closing: watch::Sender<bool>,
 }
 
 impl Engine {
-    pub fn new(data_dir: PathBuf, events: mpsc::Sender<Value>) -> Result<Self, OpError> {
+    pub fn new(name: String, data_dir: PathBuf) -> Result<Self, OpError> {
         platform::private_dir(&data_dir)?;
-        Ok(Self { data_dir, host: Mutex::new(None), events, closing: watch::channel(false).0 })
+        let (host, closing) = (Mutex::new(None), watch::channel(false).0);
+        Ok(Self { name, data_dir, host, closing })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.data_dir
     }
 
     async fn link(&self) -> Result<Link, OpError> {
@@ -183,8 +192,14 @@ impl Engine {
         envelope(Err(OpError::new("busy", "the hosting process keeps exiting")))
     }
 
-    /// Feeds live events into this process until it exits, whoever hosts the account.
-    pub async fn follow(&self, request: Value) {
+    /// Hands live events to `to`, whoever hosts the account, until it takes no more.
+    pub async fn follow(&self, request: Value, to: impl Fn(Value) -> bool) {
+        let deliver = |mut event: Value| {
+            if event.is_object() {
+                event["account"] = json!(self.name);
+            }
+            to(event)
+        };
         loop {
             match self.link().await {
                 Ok(Link::Here(host)) => {
@@ -197,9 +212,7 @@ impl Engine {
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         };
-                        if ops::visible(&request, &event)
-                            && self.events.send((*event).clone()).is_err()
-                        {
+                        if ops::visible(&request, &event) && !deliver((*event).clone()) {
                             return;
                         }
                     }
@@ -209,13 +222,15 @@ impl Engine {
                         let mut lines = BufReader::new(stream).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
                             let Ok(event) = serde_json::from_str(&line) else { continue };
-                            if self.events.send(event).is_err() {
+                            if !deliver(event) {
                                 return;
                             }
                         }
                     }
                     // Events between the two hosts are lost to us, so say so.
-                    let _ = self.events.send(json!({ "type": "gap" }));
+                    if !deliver(json!({ "type": "gap" })) {
+                        return;
+                    }
                 }
                 Err(_) => sleep(Duration::from_secs(1)).await,
             }
@@ -318,7 +333,15 @@ async fn serve(host: Arc<Host>, stream: Stream) {
         }
     }
     let _serving = Serving::new(&host);
-    let reply = envelope(ops::run(&host, &request).await);
+    let reply = if request["op"] == "wait" {
+        // Nothing follows a request, so what can be read now is the end of it: nobody is waiting.
+        tokio::select! {
+            reply = ops::run(&host, &request) => envelope(reply),
+            _ = platform::hung_up(&mut stream) => return,
+        }
+    } else {
+        envelope(ops::run(&host, &request).await)
+    };
     if write_line(&mut stream, &reply).await.is_ok() {
         platform::delivered(stream).await;
     }

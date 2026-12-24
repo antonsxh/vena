@@ -16,17 +16,17 @@
     </style>
   </defs>
   <rect width="1280" height="340" rx="18" fill="#14070b"/>
-  <path class="fine" d="M0 60C120 66 180 116 244 149M0 262C90 250 150 196 214 164M120 340C150 280 170 230 200 172M1040 78C1090 40 1140 34 1190 0M1040 232C1090 262 1130 300 1150 340"/>
+  <path class="fine" d="M0 60C120 66 180 116 244 149M0 262C90 250 150 196 214 164M120 340C150 280 170 230 200 172M1031 62C1090 34 1140 30 1190 0M1022 266C1034 300 1080 306 1104 340"/>
   <path id="in" class="vein" d="M0 176C130 176 220 176 290 128C312 113 326 100 344 100"/>
   <path class="word" d="M344 100L390 200L436 100M474 150H574A50 50 0 1 0 559 186M624 200V100M624 148A44 44 0 0 1 712 148V200M860 150A50 50 0 1 0 760 150A50 50 0 1 0 860 150M860 100V200"/>
   <g class="vein">
-    <path d="M860 200C910 200 920 78 1010 78"/><path d="M860 200C920 200 940 155 1010 155"/><path d="M860 200C910 200 930 232 1010 232"/>
+    <path d="M860 200C914 200 916 62 1010 62"/><path d="M860 200C918 200 930 126 1010 126"/><path d="M860 200C910 200 940 190 1010 190"/><path d="M860 200C912 200 930 254 1010 254"/>
   </g>
   <g>
     <path class="flow" d="M0 176C130 176 220 176 290 128C312 113 326 100 344 100"/>
-    <path class="flow" d="M860 200C910 200 920 78 1010 78"/><path class="flow" d="M860 200C920 200 940 155 1010 155"/><path class="flow" d="M860 200C910 200 930 232 1010 232"/>
+    <path class="flow" d="M860 200C914 200 916 62 1010 62"/><path class="flow" d="M860 200C918 200 930 126 1010 126"/><path class="flow" d="M860 200C910 200 940 190 1010 190"/><path class="flow" d="M860 200C912 200 930 254 1010 254"/>
   </g>
-  <g fill="#14070b" stroke="#ff5a5f" stroke-width="6"><circle cx="1020" cy="78" r="11"/><circle cx="1020" cy="155" r="11"/><circle cx="1020" cy="232" r="11"/></g>
-  <text class="label" x="1048" y="87">cli</text><text class="label" x="1048" y="164">tui</text><text class="label" x="1048" y="241">mcp</text>
+  <g fill="#14070b" stroke="#ff5a5f" stroke-width="6"><circle cx="1020" cy="62" r="11"/><circle cx="1020" cy="126" r="11"/><circle cx="1020" cy="190" r="11"/><circle cx="1020" cy="254" r="11"/></g>
+  <text class="label" x="1048" y="71">cli</text><text class="label" x="1048" y="135">tui</text><text class="label" x="1048" y="199">mcp</text><text class="label" x="1048" y="263">http</text>
   <text class="tag" x="336" y="284">Matrix for agents, in the terminal.</text>
 </svg>

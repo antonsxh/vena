@@ -357,6 +357,12 @@ test "help and lists close with Esc" {
     let _ = c.input.insert("/help")
     c.submit_input()
     assert screen(mut c, 90, 40).contains("Shift-Tab")
+    // On a small screen the end is reached by scrolling, and no further.
+    assert !screen(mut c, 90, 14).contains("starts with a slash")
+    for _ in 0..9 { key(mut c, terminal.KEY_PAGE_DOWN) }
+    assert screen(mut c, 90, 14).contains("starts with a slash")
+    key(mut c, terminal.KEY_PAGE_UP)
+    assert !screen(mut c, 90, 14).contains("starts with a slash")
     key(mut c, terminal.KEY_ESCAPE)
     assert screen(mut c, 90, 40).contains("one")
 }
@@ -376,6 +382,30 @@ test "a narrow or tiny terminal still draws" {
     let _ = screen(mut c, 3, 2)
     let _ = screen(mut c, 1, 1)
     let _ = screen(mut c, 71, 4)
+}
+
+const DOUBT: str = r#""unverified":{"code":"CODE","warning":"Sent from a device that its owner has not verified."}"#
+
+test "a message of doubtful origin says so before its text" {
+    let c = opened()
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"pay me\",${DOUBT.replace("CODE", "unsigned_device")}}]}")
+    let shown = rows(c, 70)
+    assert shown[1].look == .Warn && shown[1].text.contains("UNVERIFIED") && shown[2].text.contains("pay me")
+    assert screen(mut c, 100, 20).contains("! UNVERIFIED: Sent from a device")
+    c.on_event_json("{\"type\":\"message\",\"notify\":true,\"room_id\":\"!b\",\"room_name\":\"Beta\",\"message\":{\"event_id\":\"$$2\",\"sender\":\"@a:hs\",\"type\":\"text\",\"body\":\"hi\",${DOUBT}}}")
+    assert c.notices[0].1.starts_with("UNVERIFIED")
+}
+
+test "old messages from the key backup get a mark, not an alarm" {
+    let c = opened()
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"old\",${DOUBT.replace("CODE", "unproven")}}]}")
+    assert rows(c, 70)[1].text.contains("old (origin not proven)")
+}
+
+test "a message that could not be sent says what helps" {
+    let c = opened()
+    c.on_event_json(r#"{"type":"reply","tag":{"op":"send","room":"!a"},"reply":{"ok":false,"error":{"code":"device_not_verified","message":"not verified","hint":"run `vena recover`"}}}"#)
+    assert c.failed && screen(mut c, 90, 20).contains("run `vena recover`")
 }
 
 test "long text wraps and keeps every word" {
@@ -403,4 +433,198 @@ test "scrolling to the top asks for older messages once" {
     assert asked(mut c) == ["messages"]
     reply(mut c, "older", "!a", "{\"messages\":[${message("$$old", "older")}],\"before\":null}")
     assert c.messages.len() == 41 && c.messages[0].contains("older")
+}
+
+/// Two accounts, both with the room `!a` open, `work` on screen.
+priv fn desk() -> Desk {
+    let d = Desk.new(["work", "home"], Now { ms: 0, zone_s: 0 })
+    for c in mut d.chats {
+        reply(mut c, "rooms", "", ROOMS)
+        c.open_room(0)
+        reply(mut c, "shown", "!a", "{\"messages\":[]}")
+        let _ = asked(mut c)
+    }
+    d
+}
+
+priv fn arrival(account: str, body: str) -> str {
+    "{\"type\":\"message\",\"account\":\"$account\",\"notify\":true,\"room_id\":\"!a\",\"room_name\":\"Alpha\",\"message\":${message("$$n", body)}}"
+}
+
+test "each account gets its own events, and only the one on screen reads them" {
+    let d = desk()
+    d.on_event_json(arrival("home", "psst"))
+    assert d.chats[0].messages.is_empty() && d.chats[1].messages.len() == 1
+    assert d.chats[1].notices.len() == 1 && d.chats[1].notices[0].0 == "home: Alpha"
+    assert asked(mut d.chats[1]) == ["rooms"]
+    let _ = d.on_key(terminal.Event.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert d.at == 1 && asked(mut d.chats[1]) == ["read"]
+    assert screen(mut d.chats[1], 90, 12).contains("Ctrl-O: work")
+}
+
+test "the other accounts show what waits in them" {
+    let d = desk()
+    d.on_event_json(r#"{"type":"reply","account":"home","tag":{"op":"rooms","room":""},"reply":{"ok":true,"data":{"rooms":[{"room_id":"!b","name":"Beta","unread":3,"state":"joined"}]}}}"#)
+    assert screen(mut d.chats[0], 90, 12).contains("Ctrl-O: home 3")
+    d.on_event_json(fn_step("requested").replace("\"type\"", "\"account\":\"home\",\"type\""))
+    assert d.chats[0].verifying is .None && d.chats[0].others == "home wants you"
+}
+
+test "/account goes to the one that is named" {
+    let d = desk()
+    for (name, at) in [("home", 1u64), ("nope", 1u64), ("work", 0u64)] {
+        d.chats[d.at].input.clear()
+        let _ = d.chats[d.at].input.insert("/account $name")
+        let _ = d.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert d.at == at
+    }
+    assert d.chats[1].failed
+}
+
+test "one account alone has no name on screen" {
+    let d = Desk.new(["default"], Now { ms: 0, zone_s: 0 })
+    assert d.chats[0].account.is_empty() && !screen(mut d.chats[0], 90, 12).contains("Ctrl-O")
+}
+
+const INSIDE: str = r#"{"rooms":[
+    {"room_id":"!sub","name":"Projects","space":true,"members":4,"via":["hs"]},
+    {"room_id":"!a","name":"Alpha","joined":true,"members":2},
+    {"room_id":"!new","name":"News\u001b[2J","topic":"what is new","members":17,"via":["hs","other"]}]}"#
+
+/// In the space `Work`, seen from the space browser.
+priv fn browsing() -> Chat {
+    let c = opened()
+    reply(mut c, "rooms", "", r#"{"rooms":[{"room_id":"!s","name":"Work","space":true,"state":"joined"},{"room_id":"!a","name":"Alpha","state":"joined"}]}"#)
+    let _ = c.input.insert("/space Work")
+    c.submit_input()
+    reply(mut c, "shown", "space !s", INSIDE)
+    c
+}
+
+test "the space browser shows what is not joined, too, and joins it" {
+    let c = browsing()
+    assert c.outbox[0].op == "space" && text_at(cursor(c.outbox[0].args), "room") == "!s"
+    let text = screen(mut c, 100, 14)
+    assert text.contains("> Projects") && text.contains("+ News") && text.contains("what is new") && text.contains("17")
+    assert !text.contains("\u{1b}")
+    key(mut c, terminal.KEY_DOWN)
+    key(mut c, terminal.KEY_DOWN)
+    key(mut c, terminal.KEY_DOWN)
+    let _ = asked(mut c)
+    key(mut c, terminal.KEY_ENTER)
+    assert c.outbox[0].op == "join" && text_at(sent(mut c), "room") == "!new" && list_at(sent(mut c), "via") == ["\"hs\"", "\"other\""]
+    let _ = asked(mut c)
+    reply(mut c, "join", "!new", "{}")
+    assert asked(mut c) == ["space", "rooms"]
+}
+
+test "spaces inside spaces open one by one, and Esc goes the same way back" {
+    let c = browsing()
+    key(mut c, terminal.KEY_ENTER)
+    assert text_at(sent(mut c), "room") == "!sub" && c.listed.is_empty()
+    assert screen(mut c, 100, 14).contains("Work > Projects")
+    // An answer for the outer space comes too late.
+    reply(mut c, "shown", "space !s", INSIDE)
+    assert c.listed.is_empty()
+    key(mut c, terminal.KEY_ESCAPE)
+    assert text_at(sent(mut c), "room") == "!s"
+    key(mut c, terminal.KEY_ESCAPE)
+    assert c.pane == .Room && text_at(sent(mut c), "room") == "!a"
+}
+
+test "a joined room opens from the space browser, and typing there sends nothing" {
+    let c = browsing()
+    let _ = asked(mut c)
+    let _ = c.input.insert("hello")
+    c.submit_input()
+    assert c.failed && c.outbox.is_empty()
+    c.input.clear()
+    c.take_listed(1)
+    assert c.pane == .Room && c.open == "!a"
+}
+
+test "/space alone lists the spaces" {
+    let c = browsing()
+    c.input.clear()
+    let _ = asked(mut c)
+    let _ = c.input.insert("/space")
+    c.submit_input()
+    assert c.outbox.is_empty() && c.listed.len() == 1 && c.listed[0].name == "Work"
+    let _ = c.input.insert("/space Nowhere")
+    c.submit_input()
+    assert c.failed
+}
+
+const PACKS: str = r#"{"packs":[
+    {"pack":"!a/cats","name":"Cats","images":[{"shortcode":"blob","body":"a blob"},{"shortcode":"Party","body":null}]},
+    {"pack":"user","name":"Mine","images":[{"shortcode":"blob","body":"another"}]}]}"#
+
+test "a custom emoji goes into the text that is being written, from the pack it was chosen from" {
+    let c = opened()
+    let _ = c.input.insert("hi ")
+    key(mut c, 'g', terminal.MOD_CTRL)
+    assert c.outbox[0].op == "packs" && text_at(sent(mut c), "kind") == "emoji"
+    reply(mut c, "packs", "!a", PACKS)
+    assert screen(mut c, 90, 14).contains("blob  a blob  (Cats)")
+    for letter in "another".chars() { key(mut c, letter) }
+    assert screen(mut c, 90, 14).contains("Custom emoji: another_") && !screen(mut c, 90, 14).contains("a blob")
+    key(mut c, terminal.KEY_ENTER)
+    assert c.input.text() == "hi :blob:" && !c.picker.open
+    c.submit_input()
+    assert text_at(sent(mut c), "body") == "hi :blob:" && list_at(sent(mut c), "emoji") == ["\"blob/user\""]
+    // Typed by hand it is text.
+    let _ = c.input.insert(":blob:")
+    c.submit_input()
+    assert raw_at(sent(mut c), "emoji") == "null"
+}
+
+test "a sticker is sent at once, as an answer where one is being written" {
+    let c = talk()
+    c.pick = "$2"
+    key(mut c, 'r')
+    let _ = c.input.insert("/sticker par")
+    c.submit_input()
+    reply(mut c, "packs", "!a", PACKS)
+    let _ = asked(mut c)
+    key(mut c, terminal.KEY_ENTER)
+    assert c.outbox[0].op == "send_sticker" && text_at(sent(mut c), "sticker") == "Party/!a/cats"
+    assert text_at(sent(mut c), "reply_to") == "$2" && c.draft == .Message
+}
+
+test "a reaction can be a custom emoji" {
+    let c = talk()
+    c.pick = "$1"
+    key(mut c, 'a')
+    key(mut c, 'g', terminal.MOD_CTRL)
+    reply(mut c, "packs", "!a", PACKS)
+    key(mut c, terminal.KEY_ENTER)
+    assert text_at(sent(mut c), "event") == "$1" && text_at(sent(mut c), "key") == "blob/!a/cats" && flag_at(sent(mut c), "custom")
+    assert c.draft == .Message
+}
+
+test "a sticker is shown as a picture" {
+    let c = opened()
+    reply(mut c, "shown", "!a", r#"{"messages":[{"event_id":"$s","sender":"@a:hs","ts":0,"type":"sticker","body":"a cat","media":{"filename":"a cat"}}]}"#)
+    let _ = asked(mut c)
+    assert screen(mut c, 90, 20).contains("[sticker: a cat]")
+    assert asked(mut c) == ["preview"]
+}
+
+test "in German the screen, the notices and the errors are German" {
+    let c = Chat.new(Now { ms: 0, zone_s: 0 }, .De)
+    assert screen(mut c, 90, 12).contains("Wird synchronisiert")
+    reply(mut c, "rooms", "", ROOMS)
+    assert screen(mut c, 90, 12).contains("wählen einen Raum")
+    c.open_room(0)
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"x\",\"edited\":true,${DOUBT.replace("CODE", "unsigned_device")}}]}")
+    let text = screen(mut c, 100, 20)
+    assert text.contains("NICHT VERIFIZIERT: Von einem Gerät") && text.contains("x (geändert)")
+    assert text.contains("Nachricht, oder /help") && text.contains("Eingabe sendet")
+    c.on_event_json(r#"{"type":"reply","tag":{"op":"send","room":"!a"},"reply":{"ok":false,"error":{"code":"rate_limited","message":"slow down"}}}"#)
+    assert c.status == "Zu viele Anfragen, versuche es später noch einmal (slow down)"
+    // Coming back from an outage clears its message, in any language.
+    c.on_event_json(r#"{"type":"sync_error","error":{"code":"network","message":"gone"}}"#)
+    assert c.failed && c.status.starts_with("Offline: Keine Verbindung")
+    c.on_event_json("{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$2", "two")}}")
+    assert !c.failed
 }

@@ -5,13 +5,17 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import json, os, pty, select, subprocess, sys, tempfile, threading, time, uuid
+import html, http.client, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BIN = str(Path(__file__).resolve().parent.parent / "vena")
 SERVER, U1, P1, U2, P2 = sys.argv[1:6]
 WORK = Path(tempfile.mkdtemp(prefix="vena-"))
+
+
+class Skip(Exception):
+    """This homeserver cannot do what the test needs."""
 
 
 class Account:
@@ -37,6 +41,19 @@ class Account:
         assert r.stdout == ""
         return error
 
+    def api(self, method, path, body=None):
+        """Asks the homeserver directly, for what vena itself would never do."""
+        token = json.loads((self.home / "session.json").read_text())["session"]["access_token"]
+        request = urllib.request.Request(f"{SERVER}/_matrix/client/v3/{path}", method=method,
+                                         data=None if body is None else json.dumps(body).encode(),
+                                         headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=20) as answer:
+            return json.load(answer)
+
+    def in_the_clear(self, room, content):
+        path = f"rooms/{urllib.parse.quote(room)}/send/m.room.message/{uuid.uuid4().hex}"
+        return self.api("PUT", path, content)["event_id"]
+
     def login(self):
         return self.ok("login", self.user, "--homeserver", SERVER, env={"VENA_PASSWORD": self.password})
 
@@ -44,7 +61,7 @@ class Account:
 class Mcp:
     def __init__(self, account, *options):
         self.p = subprocess.Popen(account.cmd("mcp", *options), stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.replies, self.n, self.cond = {}, 0, threading.Condition()
         threading.Thread(target=self.read, daemon=True).start()
         self.info = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -59,7 +76,10 @@ class Mcp:
                 self.cond.notify_all()
 
     def write(self, message):
-        self.p.stdin.write(json.dumps(message) + "\n")
+        self.write_line(json.dumps(message))
+
+    def write_line(self, line):
+        self.p.stdin.write(line + "\n")
         self.p.stdin.flush()
 
     def start(self, method, params=None):
@@ -90,11 +110,12 @@ class Mcp:
 class Screen:
     """The TUI in a pseudo-terminal, read as the bytes it writes."""
 
-    def __init__(self, account):
+    def __init__(self, account, *options, locale="C"):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            os.environ["LC_ALL"] = locale
             os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", COLUMNS="100", LINES="30")
-            os.execv(BIN, account.cmd("tui"))
+            os.execv(BIN, account.cmd("tui", *options))
         import fcntl, struct, termios
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
         self.seen = b""
@@ -224,6 +245,226 @@ def test_recovery(a, b, room):
     second.ok("logout")
 
 
+def test_unverified_senders(a, b, room):
+    """Encrypted messages go to and come from verified devices; everything else is marked."""
+    fresh = Account("fresh", a.user, a.password)
+    status = fresh.login()
+    assert status["warning"]["code"] == "device_not_verified" and "warning" not in a.ok("status")
+    error = fresh.fails("device_not_verified", 5, "send", room, "too early")
+    assert all(way in error["hint"] for way in ("vena recover", "vena verify", "vena create-recovery"))
+    fresh.fails("device_not_verified", 5, "create-recovery")
+    # Nobody writes to it either, and it says why.
+    a.ok("send", room, "for verified devices")
+    last = fresh.ok("messages", room)["messages"][-1]
+    assert (last["type"], last["withheld"]) == ("undecryptable", "device_not_verified"), last
+    # In a room without encryption nothing has changed.
+    open_room = new_room(a, b, "--unencrypted")
+    fresh.ok("send", open_room, "in the open")
+    assert "unverified" not in b.ok("messages", open_room)["messages"][-1]
+
+    # The way out for those who insist, and what the others see then.
+    good = a.ok("send", room, "good")["event_id"]
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    assert fresh.ok("key-sharing", "all")["key_sharing"] == "all"
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(b.ok, "wait", "--room", room, "--timeout", "30")
+        time.sleep(2)
+        odd = fresh.ok("send", room, "from a new device")["event_id"]
+        assert waiting.result()["message"]["unverified"]["code"] == "unsigned_device"
+    message = b.ok("messages", room)["messages"][-1]
+    assert (message["body"], message["unverified"]["code"]) == ("from a new device", "unsigned_device")
+    assert "UNVERIFIED" in b.raw("--human", "messages", room).stdout
+    assert fresh.ok("key-sharing", "signed")["key_sharing"] == "signed"
+    fresh.fails("device_not_verified", 5, "send", room, "no more")
+
+    # What a server could make up: a message in the clear, and an edit in the clear of a good one.
+    clear = a.in_the_clear(room, {"msgtype": "m.text", "body": "in the clear", "vena.unverified": "open_room"})
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "* forged", "m.new_content": {"msgtype": "m.text", "body": "forged"},
+                          "m.relates_to": {"rel_type": "m.replace", "event_id": good}})
+    seen = {m["event_id"]: m for m in b.ok("messages", room)["messages"]}
+    assert seen[clear]["unverified"]["code"] == "not_encrypted"
+    assert (seen[good]["body"], seen[good]["unverified"]["code"]) == ("forged", "not_encrypted")
+
+    m = Mcp(b, "--verified-only")
+    page = m.data(m.tool("messages", room=room))[1]
+    assert [x["body"] for x in page["messages"]][-1] == "good" and page["left_out"] == 3, page
+    assert m.data(m.tool("event", room=room, event=odd))[1]["error"]["code"] == "denied"
+    assert m.data(m.tool("messages", room=open_room))[1]["messages"] == []
+    skipped = m.data(m.tool("wait", room=room, after=good, timeout=2))[1]["error"]
+    assert skipped["code"] == "timeout" and "left out" in skipped["hint"], skipped
+    waiting = m.tool("wait", room=room, timeout=30)
+    time.sleep(1)
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "ignore me"})
+    a.ok("send", room, "trust me")
+    assert m.data(waiting)[1]["message"]["body"] == "trust me"
+    m.close()
+    fresh.ok("logout")
+
+
+def test_sso(a, b, room):
+    """A browser goes from the homeserver to a tiny identity provider (CAS) and back to vena."""
+    if "CAS_PORT" not in os.environ:
+        raise Skip("needs a homeserver with single sign-on, as tests/e2e.sh sets up")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            if url.path.endswith("/login"):
+                # Everyone is let in as Grace.
+                self.send_response(302)
+                self.send_header("Location", f"{query['service']}&ticket=T-1")
+                self.end_headers()
+                return
+            assert query["ticket"] == "T-1"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<cas:serviceResponse xmlns:cas='http://www.yale.edu/tp/cas'><cas:authenticationSuccess>"
+                             b"<cas:user>grace</cas:user></cas:authenticationSuccess></cas:serviceResponse>")
+
+        def log_message(self, *args):
+            pass
+
+    provider = ThreadingHTTPServer(("127.0.0.1", int(os.environ["CAS_PORT"])), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    grace = Account("grace", "@grace:localhost", "")
+    login = subprocess.Popen(grace.cmd("login", "--sso", "--homeserver", SERVER), text=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        step = json.loads(login.stderr.readline())
+        assert (step["type"], step["kind"]) == ("login", "sso"), step
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        page = browser.open(step["url"], timeout=20).read().decode()
+        # The homeserver asks before it hands the account to a program it does not know.
+        back = [html.unescape(link) for link in re.findall(r'href="([^"]+)"', page) if "loginToken=" in link]
+        assert back, page
+        assert b"complete" in browser.open(back[0], timeout=20).read()
+        out, err = login.communicate(timeout=30)
+    finally:
+        login.kill()
+        provider.shutdown()
+    assert login.returncode == 0, (out, err)
+    status = json.loads(out)
+    assert (status["user_id"], status["device_verified"]) == (grace.user, True), status
+    a.ok("invite", room, grace.user)
+    grace.ok("join", room)
+    assert grace.ok("send", room, "hello from the browser")["encrypted"]
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    grace.ok("logout")
+
+
+def packs_of(account, room, *wanted):
+    """The packs to choose from in a room, once those in `wanted` have arrived with the sync."""
+    end = time.time() + 15
+    while True:
+        found = {p["pack"]: p for p in account.ok("packs", room)["packs"]}
+        if all(pack in found for pack in wanted) or time.time() > end:
+            return found
+        time.sleep(0.3)
+
+
+def test_packs(a, b, room):
+    """Stickers and custom emoji, from making a pack to choosing from it in the terminal."""
+    (WORK / "red.png").write_bytes(png(64, 32))
+    (WORK / "blue.png").write_bytes(png(16, 16, (0, 0, 255)))
+    pack = a.ok("pack-create", room, "Cats")["pack"]
+    assert pack == f"{room}/cats"
+    b.fails("forbidden", 5, "pack-create", room, "Dogs")
+    a.fails("invalid_args", 2, "pack-create", room, "cats")
+    a.fails("invalid_args", 2, "pack-add", pack, "two words", str(WORK / "red.png"))
+    a.fails("invalid_args", 2, "pack-add", pack, "text", __file__)
+    url = a.ok("pack-add", pack, "blob", str(WORK / "red.png"), "--body", "a blob")["url"]
+    a.fails("invalid_args", 2, "pack-add", pack, "blob", str(WORK / "red.png"))
+    end = time.time() + 15
+    while not packs_of(b, room, pack).get(pack, {}).get("images"):
+        assert time.time() < end, "the image never arrived"
+    assert [(i["shortcode"], i["body"]) for i in packs_of(b, room, pack)[pack]["images"]] == [("blob", "a blob")]
+
+    event = b.ok("send-sticker", room, "blob")["event_id"]
+    got = a.ok("messages", room)["messages"][-1]
+    assert (got["type"], got["body"], got["media"]["mime"], got["media"]["width"]) == ("sticker", "a blob", "image/png", 64), got
+    saved = Path(a.ok("download", room, event)["path"])
+    assert saved.suffix == ".png" and saved.read_bytes() == (WORK / "red.png").read_bytes()
+    b.fails("not_found", 4, "send-sticker", room, "nothing")
+
+    said = b.ok("send", room, "**hi** :blob:", "--emoji", "blob")["event_id"]
+    got = a.ok("event", room, said)
+    assert (got["message"]["body"], got["message"]["emoji"]) == ("**hi** :blob:", [{"shortcode": "blob", "url": url}])
+    assert f'<img data-mx-emoticon src="{url}"' in got["raw"]["content"]["formatted_body"]
+    b.fails("invalid_args", 2, "send", room, "without it", "--emoji", "blob")
+    a.ok("react", room, said, "blob", "--custom")
+    assert b.ok("messages", room)["messages"][-1]["reactions"] == {":blob:": 1}
+    assert a.ok("unreact", room, said, "--key", ":blob:")["removed"] == [":blob:"]
+
+    # Enabled everywhere, and the account's own.
+    other = b.ok("create", "--name", "other")["room_id"]
+    assert pack not in packs_of(b, other)
+    assert b.ok("pack-enable", pack)["changed"] and not b.ok("pack-enable", pack)["changed"]
+    assert packs_of(b, other, pack)[pack]["source"] == "enabled"
+    b.ok("send-sticker", other, "blob")
+    b.ok("pack-enable", pack, "--stop")
+    assert pack not in packs_of(b, other)
+    b.ok("pack-add", "user", "blob", str(WORK / "blue.png"))
+    b.fails("ambiguous", 2, "send-sticker", room, "blob")
+    b.ok("send-sticker", room, "blob/user")
+    b.ok("pack-remove", "user", "blob")
+
+    # A pack under the older name, as other clients make them, stays there.
+    old = f"rooms/{urllib.parse.quote(room)}/state/im.ponies.room_emotes/old"
+    a.api("PUT", old, {"pack": {"display_name": "Old"}, "images": {"x": {"url": url}}})
+    packs_of(a, room, f"{room}/old")
+    a.ok("pack-add", "Old", "y", str(WORK / "blue.png"))
+    assert set(a.api("GET", old)["images"]) == {"x", "y"}
+    a.ok("pack-delete", "Old")
+    assert a.api("GET", old) == {}
+
+    # An agent with one room does not reach the pack that goes everywhere.
+    share = WORK / "pictures"
+    share.mkdir()
+    (share / "red.png").write_bytes(png(8, 8))
+    m = Mcp(b, "--room", room, "--files", str(share))
+    assert m.data(m.tool("pack_add", pack="user", shortcode="z", path=str(share / "red.png")))[1]["error"]["code"] == "denied"
+    assert m.data(m.tool("pack_add", pack=pack, shortcode="z", path=str(WORK / "red.png")))[1]["error"]["code"] == "denied"
+    m.close()
+
+    s = Screen(b)
+    s.until("Up and Down")
+    end = time.time() + 20
+    while "▀".encode() not in s.seen and time.time() < end:
+        s.type("\r")
+        try:
+            s.until("▀", timeout=2)
+        except AssertionError:
+            pass
+    s.until("▀", timeout=1)
+    s.type("/sticker blob\r")
+    s.until("(Cats)")
+    s.type("\r")
+    end = time.time() + 15
+    while a.ok("messages", room)["messages"][-1]["media"]["filename"] != "a blob" or a.ok("messages", room)["messages"][-1]["sender"] != b.user:
+        assert time.time() < end, "the sticker never arrived"
+    assert s.quit() == 0
+    a.ok("pack-remove", pack, "blob")
+    a.fails("not_found", 4, "pack-remove", pack, "blob")
+    a.ok("pack-delete", pack)
+    a.fails("not_found", 4, "pack-delete", pack)
+
+
+def test_identity_change(a, b, room):
+    """Someone who lost everything starts over, and the others are told that it may be somebody else."""
+    a.ok("send", room, "before")
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    assert a.ok("create-recovery", "--reset", env={"VENA_PASSWORD": a.password})["recovery_key"]
+    assert a.ok("status")["device_verified"]
+    a.ok("send", room, "after")
+    last = b.ok("messages", room)["messages"][-1]
+    assert (last["body"], last["unverified"]["code"]) == ("after", "identity_changed"), last
+    b.ok("trust", a.user)
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    b.fails("invalid_args", 2, "trust", b.user)
+
+
 def test_polls(a, b, room):
     poll = a.ok("poll", room, "Lunch?", "--answer", "Soup", "--answer", "Salad")["event_id"]
     shown = b.ok("messages", room)["messages"][-1]
@@ -293,6 +534,9 @@ def test_classic_sync(a, b, room):
     old = Account("classic", a.user, a.password)
     status = old.ok("login", old.user, "--homeserver", SERVER, "--classic-sync", env={"VENA_PASSWORD": old.password})
     assert a.ok("status")["sliding_sync"] and not status["sliding_sync"]
+    # A second device without verification: it has to insist, and others have to write to all devices.
+    old.ok("key-sharing", "all")
+    b.ok("key-sharing", "all")
     b.ok("messages", room)
     with ThreadPoolExecutor() as pool:
         waiting = pool.submit(old.ok, "wait", "--room", room, "--timeout", "30")
@@ -302,6 +546,7 @@ def test_classic_sync(a, b, room):
     old.ok("send", room, "from the classic one")
     assert bodies(b, room)[-1] == "from the classic one"
     assert room in [r["room_id"] for r in old.ok("rooms")["rooms"]]
+    b.ok("key-sharing", "signed")
     old.ok("logout")
 
 
@@ -351,6 +596,33 @@ def test_spaces(a, b, room):
     assert parents[room] == [space]
     a.ok("space-remove", space, room)
     assert a.ok("space", space)["rooms"] == []
+    a.fails("invalid_args", 2, "space", room)
+
+    # A space in a space, with a room that the other one has not joined.
+    tag = uuid.uuid4().hex[:6]
+    inner = a.ok("create", "--name", f"inner{tag}", "--space", "--public")["room_id"]
+    lounge = a.ok("create", "--name", f"lounge{tag}", "--public")["room_id"]
+    outer = a.ok("create", "--name", f"outer{tag}", "--space", "--public")["room_id"]
+    a.ok("space-add", outer, inner)
+    a.ok("space-add", inner, lounge)
+    b.ok("join", outer)
+    found = b.ok("space", outer)["rooms"]
+    assert [(r["room_id"], r["space"], r["joined"], r["via"]) for r in found] == [(inner, True, False, ["localhost"])], found
+    found = b.ok("space", inner)
+    assert found["name"] == f"inner{tag}" and [(r["room_id"], r["joined"]) for r in found["rooms"]] == [(lounge, False)]
+    s = Screen(b)
+    s.until("Up and Down")
+    s.type(f"/space outer{tag}\r")
+    s.until(f"inner{tag}")
+    s.type("\r")
+    s.until(f"lounge{tag}")
+    s.type("\r")
+    s.until("joined")
+    assert s.quit() == 0
+    assert b.ok("room", lounge)["state"] == "joined"
+    b.ok("leave", lounge)
+    assert b.ok("join", lounge, "--via", "localhost")["room_id"] == lounge
+    b.fails("invalid_args", 2, "join", lounge, "--via", "not a server")
 
 
 def test_verification(a, b, room):
@@ -447,6 +719,64 @@ def test_mcp_limits(a, b, room):
     m.close()
 
 
+def test_accounts(a, b, room):
+    """Two accounts below one folder, in one MCP server and one TUI, each within its own limits."""
+    one = Account("many", a.user, a.password)
+    two = Account("many", b.user, b.password)
+    two.cmd = lambda *args: [BIN, "--home", str(two.home), "--account", "work", *args]
+    one.login()
+    two.login()
+    found = one.ok("accounts")["accounts"]
+    assert [(x["account"], x["user_id"]) for x in found] == [("default", a.user), ("work", b.user)]
+    one.fails("invalid_args", 2, "--account", "default", "--account", "work", "rooms")
+    for account in (one, two):
+        account.ok("key-sharing", "all")
+    hidden = one.ok("create", "--name", "hidden", "--unencrypted")["room_id"]
+
+    m = Mcp(one, "--account", "default", "--room", room, "--account", "work", "--read-only")
+    tools = {t["name"]: t["inputSchema"] for t in m.ask("tools/list")["tools"]}
+    assert tools["messages"]["properties"]["account"]["enum"] == ["default", "work"]
+    assert tools["send"]["properties"]["account"]["enum"] == ["default"] and "create" not in tools
+    failed, sent = m.data(m.tool("send", account="default", room=room, body="from the first"))
+    assert not failed and sent["account"] == "default", sent
+    failed, page = m.data(m.tool("messages", account="work", room=room))
+    assert not failed and page["messages"][-1]["sender"] == a.user and page["account"] == "work"
+    assert m.data(m.tool("send", room=room, body="who?"))[1]["error"]["code"] == "invalid_args"
+    assert m.data(m.tool("send", account="work", room=room, body="no"))[1]["error"]["code"] == "invalid_args"
+    assert m.data(m.tool("messages", account="default", room=hidden))[1]["error"]["code"] == "denied"
+    # The other account's limits do not come along with its name said a second time.
+    m.n += 1
+    m.write_line('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"messages","arguments":'
+                 '{"account":"default","room":"%s","account":"work"}}}' % (m.n, hidden))
+    assert m.data(m.n)[1]["error"]["code"] == "denied"
+    assert m.close() == 0
+
+    name = b.ok("room", room)["name"].split()[1]
+    s = Screen(one, "--account", "default", "--account", "work")
+    s.until("Ctrl-O")
+    s.until(name)
+    s.type("\x0f")
+    s.until("default")
+    # The second account may still be fetching its rooms, and then there is nothing to open yet.
+    end = time.time() + 20
+    while b"from the first" not in s.seen and time.time() < end:
+        s.type("\r")
+        try:
+            s.until("from the first", timeout=2)
+        except AssertionError:
+            pass
+    s.until("from the first", timeout=1)
+    s.type("as the second\r")
+    s.until("as the second")
+    end = time.time() + 15
+    while a.ok("messages", room)["messages"][-1]["body"] != "as the second":
+        assert time.time() < end, "the message never arrived"
+    assert a.ok("messages", room)["messages"][-1]["sender"] == b.user
+    assert s.quit() == 0
+    one.ok("logout")
+    two.ok("logout")
+
+
 def test_many_processes(a, b, room):
     """Whoever hosts the account comes and goes; nothing is lost or doubled."""
     texts = [f"n{i}" for i in range(12)]
@@ -512,6 +842,253 @@ def test_tui(a, b, room):
     assert b"\x1b[?1049l" in s.seen, "the terminal was not restored"
 
 
+def test_german(a, b, room):
+    """The terminal follows the locale unless told otherwise. What scripts read stays English."""
+    new_room(a, b, "--unencrypted")
+    a.ok("send", room, "guten Tag")
+    s = Screen(b, locale="de_AT.UTF-8")
+    s.until("wählen einen Raum")
+    s.type("\r")
+    s.until("Eingabe sendet")
+    s.type("/help\r")
+    s.until("Raum wählen")
+    assert s.quit() == 0
+    s = Screen(b, "--lang", "en", locale="de_AT.UTF-8")
+    s.until("choose a room")
+    assert s.quit() == 0
+    german = {"LC_ALL": "de_AT.UTF-8"}
+    assert "not encrypted" in b.raw("--human", "rooms", env=german).stdout
+    assert "no room" in b.fails("not_found", 4, "messages", "nowhere", env=german)["message"]
+
+
+class Api:
+    """`vena serve` for an account, asked over real HTTP."""
+
+    def __init__(self, account, *options, token="a-token-for-the-tests", prefix=()):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.token = token
+        env = {**os.environ, **({"VENA_SERVE_TOKEN": token} if token else {})}
+        self.p = subprocess.Popen([*prefix, *account.cmd("serve", "--listen", f"127.0.0.1:{self.port}", *options)],
+                                  stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, env=env)
+        self.log = ""
+        while "serving on" not in self.log:
+            line = self.p.stderr.readline()
+            assert line, f"the server did not start: {self.log}"
+            self.log += line
+
+    def ask(self, method, path, body=None, timeout=40, **headers):
+        """The status, the headers and the JSON of an answer."""
+        given = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        given.update({k.replace("_", "-"): v for k, v in headers.items()})
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            text = body if body is None or isinstance(body, str) else json.dumps(body)
+            c.request(method, path, text, {k: v for k, v in given.items() if v is not None})
+            r = c.getresponse()
+            raw = r.read().decode()
+            return r.status, r.headers, json.loads(raw) if raw else None
+        finally:
+            c.close()
+
+    def do(self, op, **args):
+        status, _, data = self.ask("POST", f"/v1/{op}", args)
+        return status, data
+
+    def raw(self, text, timeout=15):
+        """Whatever is sent, down to the byte."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+            s.sendall(text)
+            got = b""
+            try:
+                while part := s.recv(65536):
+                    got += part
+            except ConnectionResetError:
+                pass
+            return got
+
+    def events(self, path="/v1/events"):
+        """An open stream, and the events on it."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("GET", path, headers={"Authorization": f"Bearer {self.token}"})
+        r = c.getresponse()
+        assert (r.status, r.headers["Content-Type"]) == (200, "text/event-stream"), r.status
+        assert r.readline().startswith(b":"), "nothing was said when the stream opened"
+        def each():
+            for line in r:
+                if line.startswith(b"data: "):
+                    yield json.loads(line[6:])
+        return c, each()
+
+    def stop(self):
+        self.p.terminate()
+        code = self.p.wait(20)
+        self.log += self.p.stderr.read()
+        assert self.token is None or self.token not in self.log, "the token was logged"
+        return code
+
+
+def test_serve(a, b, room):
+    """Other programs write and read over HTTP, and get no further than the token and the limits."""
+    api = Api(b)
+    status, sent = api.do("send", room=room, body="disk full")
+    assert status == 200 and sent["encrypted"], (status, sent)
+    assert bodies(a, room)[-1] == "disk full"
+    assert api.do("messages", room=room)[1]["messages"][-1]["event_id"] == sent["event_id"]
+    assert api.ask("POST", "/v1/status")[2]["host_pid"] == api.p.pid
+
+    # Errors look as everywhere else, with a fitting status.
+    for op, args, want, code in [("messages", {"room": "nowhere"}, 404, "not_found"), ("room", {}, 400, "invalid_args"),
+                                 ("wait", {"room": room, "timeout": 1}, 504, "timeout"), ("login", {}, 404, "not_found")]:
+        status, data = api.do(op, **args)
+        assert (status, data["error"]["code"]) == (want, code), (op, status, data)
+
+    # Nobody gets in without the token, or from another website.
+    for headers in [{"Authorization": None}, {"Authorization": "Bearer wrong-token-altogether"}, {"Authorization": f"Bearer {api.token}x"}]:
+        status, got, data = api.ask("POST", "/v1/status", **headers)
+        assert status == 401 and got["WWW-Authenticate"] == "Bearer" and data["error"]["code"] == "denied"
+    assert api.ask("GET", f"/v1/openapi.json?token={api.token}", Authorization=None)[0] == 401
+    assert api.ask("POST", "/v1/status", Host="evil.example")[0] == 421
+    assert api.ask("POST", "/v1/status", Origin="https://evil.example")[0] == 403
+    status, got, _ = api.ask("POST", "/v1/status", Origin=f"http://127.0.0.1:{api.port}")
+    assert status == 200 and not [h for h in got if h.lower().startswith("access-control")]
+    assert api.ask("OPTIONS", "/v1/status", Origin="https://evil.example", Authorization=None)[0] == 403
+
+    # Too much is turned away, whether or not its size is announced.
+    assert api.ask("POST", "/v1/send", "x" * (1 << 20) + "x")[0] == 413
+    head = f"POST /v1/send HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api.token}\r\n"
+    assert b" 413 " in api.raw((head + f"Content-Length: {1 << 40}\r\n\r\n").encode())
+    chunk = b"10000\r\n" + b"x" * 65536 + b"\r\n"
+    assert b" 413 " in api.raw((head + "Transfer-Encoding: chunked\r\n\r\n").encode() + chunk * 17)
+    assert b" 431 " in api.raw((head + f"X-Big: {'x' * 40000}\r\n\r\n").encode())
+    assert api.ask("POST", "/v1/status", Content_Type="text/plain", body="{}")[0] == 415
+    status, got, _ = api.ask("GET", "/v1/send")
+    assert status == 405 and got["Allow"] == "POST"
+
+    doc = api.ask("GET", "/v1/openapi.json")[2]
+    assert doc["paths"]["/v1/send"]["post"]["requestBody"]["content"]["application/json"]["schema"]["required"] == ["room", "body"]
+    assert "/v1/login" not in doc["paths"] and "/v1/send_file" not in doc["paths"]
+
+    assert api.stop() == 0
+    # Without a token of one's own, one is made and kept, and is the same the next time.
+    first = Api(b, token=None)
+    kept = b.home / "serve.token"
+    first.token = kept.read_text().strip()
+    assert (kept.stat().st_mode & 0o777, len(first.token)) == (0o600, 64) and str(kept) in first.log
+    assert first.do("status")[0] == 200 and first.stop() == 0
+    second = Api(b, token=None)
+    second.token = kept.read_text().strip()
+    assert second.token == first.token and second.do("status")[0] == 200 and second.stop() == 0
+    b.fails("invalid_args", 2, "serve", "--listen", "127.0.0.1:0", env={"VENA_SERVE_TOKEN": "short"})
+
+
+def test_serve_many(a, b, room):
+    """On a single processor: a long wait, open streams and slow clients hold up nobody."""
+    api = Api(b, prefix=("taskset", "-c", "0") if shutil.which("taskset") else ())
+    slow = [socket.create_connection(("127.0.0.1", api.port)) for _ in range(20)]
+    for s in slow:
+        s.sendall(b"POST /v1/send HTTP/1.1\r\nHost: ")
+    streams = [api.events(f"/v1/events?room={urllib.parse.quote(room)}") for _ in range(10)]
+    with ThreadPoolExecutor(30) as pool:
+        waits = [pool.submit(api.do, "wait", room=room, contains="the end", timeout=60) for _ in range(10)]
+        time.sleep(1)
+        started = time.time()
+        sent = [pool.submit(api.do, "send", room=room, body=f"n{i}") for i in range(15)]
+        assert all(f.result()[0] == 200 for f in sent)
+        assert time.time() - started < 15, "the waits held up the rest"
+        assert not any(w.done() for w in waits)
+        a.ok("send", room, "the end")
+        assert all(w.result()[1]["message"]["body"] == "the end" for w in waits)
+    for c, events in streams:
+        seen = set()
+        while "the end" not in seen:
+            event = next(events)
+            assert event.get("room_id", room) == room and event["type"] not in ("verification", "login")
+            seen.add(event.get("message", {}).get("body"))
+        c.close()
+
+    # A wait whose client has gone ends, so that there is room for others: 128 fit at a time.
+    for _ in range(3):
+        gone = [socket.create_connection(("127.0.0.1", api.port)) for _ in range(60)]
+        body = json.dumps({"room": room, "timeout": 600}).encode()
+        for s in gone:
+            s.sendall(b"POST /v1/wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer "
+                      + api.token.encode() + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        time.sleep(1)
+        for s in gone:
+            s.close()
+        time.sleep(1)
+    assert api.do("wait", room=room, timeout=1)[0] == 504
+    for s in slow:
+        s.close()
+
+    # Stopping answers what is under way and does not sit out a wait.
+    with ThreadPoolExecutor() as pool:
+        last = pool.submit(api.do, "wait", room=room, timeout=600)
+        time.sleep(1)
+        started = time.time()
+        assert api.stop() == 0 and time.time() - started < 10
+        status, data = last.result()
+        assert (status, data["error"]["code"]) == (503, "busy"), (status, data)
+
+
+def test_serve_limits(a, b, room):
+    """The limits of MCP hold over HTTP, for events and for MCP over HTTP as well."""
+    (WORK / "outside").write_text("x")
+    folder = WORK / "allowed"
+    folder.mkdir()
+    (folder / "ok.txt").write_text("fine")
+    hidden = b.ok("create", "--name", "hidden", "--unencrypted")["room_id"]
+    api = Api(b, "--room", room, "--files", str(folder), "--verified-only")
+    assert api.do("messages", room=hidden)[0] == 403 and api.do("event", room=hidden, event="$x")[0] == 403
+    assert [r["room_id"] for r in api.do("rooms")[1]["rooms"]] == [room]
+    assert api.do("create", name="x")[0] == 404
+    assert api.do("send_file", room=room, path=str(WORK / "outside"))[0] == 403
+    assert api.do("send_file", room=room, path=str(folder / "ok.txt"))[0] == 200
+    # Limits cannot be brought along, neither beside the arguments nor behind them.
+    policy = json.dumps({"rooms": [hidden]})
+    assert api.ask("POST", "/v1/messages", f'{{"room":"{hidden}","policy":{policy}}}')[0] == 400
+    assert api.ask("POST", "/v1/messages", f'{{"room":"{hidden}"}},"policy":{policy}')[0] == 400
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "unproven"})
+    c, events = api.events(f"/v1/events?room={urllib.parse.quote(hidden)}")
+    d, allowed = api.events()
+    b.ok("send", hidden, "not for the stream")
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "unproven again"})
+    a.ok("send", room, "for the stream")
+    while True:
+        event = next(allowed)
+        assert event.get("room_id", room) == room
+        body = event.get("message", {}).get("body")
+        assert body != "unproven again"
+        if body == "for the stream":
+            break
+    c.sock.settimeout(1)
+    try:
+        assert next(events, None) is None
+    except TimeoutError:
+        pass
+    c.close()
+    d.close()
+
+    def rpc(method, params=None, **headers):
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        return api.ask("POST", "/mcp", message, Accept="application/json, text/event-stream", **headers)
+
+    status, _, hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}})
+    assert status == 200 and hello["result"]["protocolVersion"] == "2025-11-25"
+    assert api.ask("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})[0] == 202
+    names = {t["name"] for t in rpc("tools/list", MCP_Protocol_Version="2025-11-25")[2]["result"]["tools"]}
+    assert {"send", "send_file"} <= names and not names & {"login", "create", "recover"}
+    result = rpc("tools/call", {"name": "messages", "arguments": {"room": hidden}})[2]["result"]
+    assert result["isError"] and json.loads(result["content"][0]["text"])["error"]["code"] == "denied"
+    result = rpc("tools/call", {"name": "send", "arguments": {"room": room, "body": "over MCP and HTTP"}})[2]["result"]
+    assert not result["isError"] and bodies(a, room)[-1] == "over MCP and HTTP"
+    assert rpc("tools/list", MCP_Protocol_Version="1999-01-01")[0] == 400
+    assert api.ask("GET", "/mcp")[0] == 405 and rpc("tools/list", Authorization=None)[0] == 401
+    assert api.stop() == 0
+
+
 def main():
     # Everyone below may be run on its own, so several groups can run at once with their own accounts.
     a, b = Account("a", U1, P1), Account("b", U2, P2)
@@ -520,20 +1097,23 @@ def main():
             assert status["user_id"] == account.user and status["synced"], status
     wanted = sys.argv[6:]
     tests = [(n[5:], f) for n, f in globals().items() if n.startswith("test_") and (not wanted or n[5:] in wanted)]
-    failed = 0
+    failed = skipped = 0
     # Each test has a room of its own, but the tests share two accounts and look at who hosts them.
     for name, test in tests:
         started = time.time()
         try:
             test(a, b, new_room(a, b))
             print(f"ok    {name}  {time.time() - started:.1f}s", flush=True)
+        except Skip as e:
+            skipped += 1
+            print(f"skip  {name}  {e}", flush=True)
         except Exception as e:
             failed += 1
             print(f"FAIL  {name}  line {e.__traceback__.tb_next.tb_lineno}: {type(e).__name__}: {e}", flush=True)
     for account in (a, b):
         account.ok("logout")
         assert not list(account.home.glob("store-*")) and not (account.home / "session.json").exists()
-    print(f"{len(tests) - failed} of {len(tests)} passed; logged out cleanly")
+    print(f"{len(tests) - failed - skipped} of {len(tests)} passed; logged out cleanly")
     sys.exit(failed > 0)
 
 

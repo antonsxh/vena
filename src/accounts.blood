@@ -1,0 +1,71 @@
+/// Several accounts beside each other. Each is a data folder of its own: the main one, which is
+/// all there is until somebody asks for more, and `accounts/NAME` inside it.
+namespace vena
+
+pub struct Account {
+    pub name: str
+    pub folder: str
+}
+
+/// The words of a command line that belong to one account: what follows its `--account`. The first
+/// section has no account and holds what comes before any.
+pub struct Section { pub account: str, pub words: Vec<str> }
+
+pub const MAIN: str = "default"
+
+/// Where an account called `word` lives: `NAME`, or `NAME=FOLDER` for one kept elsewhere.
+pub fn account_at(base: str, word: str) -> Account fails { Usage } {
+    let eq = word.find("=") ?? word.len()
+    let name = word[0..eq].clone()
+    let plain = !name.is_empty() && name.byte(0) != '.'
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let fits = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        // The name becomes a folder, so it must not lead anywhere else.
+        if !fits { plain = false }
+    }
+    if !plain { fail Usage { message: "`$name` is no account name: letters, digits, `-`, `_` and `.`, or NAME=FOLDER for one kept elsewhere" } }
+    if eq < word.len() {
+        if eq + 1 == word.len() { fail Usage { message: "`$word` names no folder" } }
+        return Account { name, folder: word[eq + 1..word.len()].clone() }
+    }
+    let folder = if name == MAIN { base.clone() } else { std.path.join(base, "accounts/$name") }
+    Account { name, folder }
+}
+
+/// The accounts a command line names, or the main one.
+pub fn accounts_of(base: str, sections: Vec<Section>) -> Vec<Account> fails { Usage } {
+    let out: Vec<Account> = []
+    for s in sections {
+        if !s.account.is_empty() { out.push(account_at(base, s.account)?) }
+    }
+    if out.is_empty() { out.push(account_at(base, MAIN)?) }
+    out
+}
+
+/// Who is logged in to a folder, or nothing. Read from the file, so that it needs neither the
+/// network nor the account's lock.
+pub fn user_in(folder: str) -> str needs { std.sys.Fs } {
+    let saved = std.sys.Fs.read_text(std.path.join(folder, "session.json")) ?? ""
+    let c = cursor(saved)
+    let user = text_at(cursor(raw_at(c, "session")), "user_id")
+    if user.is_empty() { text_at(cursor(raw_at(c, "oauth")), "user_id") } else { user }
+}
+
+/// `vena accounts`: every account below the main folder.
+pub fn list_accounts(base: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let names: Vec<str> = [MAIN]
+    let found = std.sys.Fs.list(std.path.join(base, "accounts")) ?? []
+    for entry in found { names.push(entry.name.clone()) }
+    let rows: Vec<str> = []
+    let lines = ""
+    for name in names {
+        let account = account_at(base, name) catch { Usage { .. } => continue }
+        let user = user_in(account.folder)
+        let shown = if user.is_empty() { "null" } else { quote(user) }
+        rows.push("{\"account\":${quote(name)},\"user_id\":$shown,\"data_dir\":${quote(account.folder)}}")
+        lines.push(one_line("$name  ${if user.is_empty() { "not logged in" } else { user }}"))
+        lines.push("\n")
+    }
+    say(if json { "{\"accounts\":[${std.text.join(rows, ",")}]}\n" } else { lines })
+}

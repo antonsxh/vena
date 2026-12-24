@@ -65,9 +65,19 @@ test "global options are taken out wherever they stand" {
     assert g.rest == ["send", "r", "--", "--human"]
 }
 
+priv fn folder_of(word: str) -> str { try { account_at("/data", word)?.folder } catch { Usage { .. } => "refused" } }
+
+test "an account is a folder below the main one, or one that is named" {
+    assert folder_of("default") == "/data" && folder_of("work") == "/data/accounts/work"
+    assert folder_of("work=/elsewhere/x") == "/elsewhere/x"
+    for bad in ["..", "a/b", "", "=x", "a=", ".hidden"] { assert folder_of(bad) == "refused" }
+    assert accounts_of("/data", parse_globals(["send"])?.sections)?[0].folder == "/data"
+    assert accounts_of("/data", parse_globals(["tui", "--account", "default", "--account", "work"])?.sections)?.len() == 2
+}
+
 test "exit codes separate what a script can do about it" {
     assert exit_code("invalid_args") == 2 && exit_code("not_logged_in") == 3
-    assert exit_code("not_found") == 4 && exit_code("denied") == 5
+    assert exit_code("not_found") == 4 && exit_code("denied") == 5 && exit_code("device_not_verified") == 5
     assert exit_code("network") == 6 && exit_code("timeout") == 7 && exit_code("internal") == 1
 }
 
@@ -86,6 +96,16 @@ test "dates are shown only for other days" {
 test "escape sequences in messages do not reach the terminal" {
     let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"\u001b]0;owned\u0007x","event_id":"$e"}"#), Now { ms: 0, zone_s: 0 })
     assert !line.contains("\u{1b}") && !line.contains("\u{7}")
+}
+
+test "a doubtful sender is announced before the text, and one marked for agents only in the JSON" {
+    let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"hi","event_id":"$e","unverified":{"code":"unsigned_device","warning":"Careful."}}"#), Now { ms: 0, zone_s: 0 })
+    assert line.contains("UNVERIFIED: Careful.\n    hi")
+}
+
+test "status leads with what is wrong" {
+    let text = describe("status", r#"{"user_id":"@a:hs","warning":{"code":"device_not_verified","message":"not verified","hint":"do this"}}"#, Now { ms: 0, zone_s: 0 })
+    assert text.starts_with("WARNING: not verified.\n  do this\n") && !text.contains("{")
 }
 
 test "a list can be required" {
@@ -108,4 +128,6 @@ test "a browser login shows the address and the code, cleaned" {
     let steps = browser_steps(cursor(r#"{"kind":"oauth","url":"https://a.b/x","code":"AB\u001b[2J12","qr":["1"]}"#))
     assert steps.contains("https://a.b/x") && steps.contains("AB") && !steps.contains("[2J12\u{1b}")
     assert !steps.contains("AB\u{1b}")
+    let here = browser_steps(cursor(r#"{"kind":"browser","url":"https://a.b/authorize"}"#))
+    assert here.contains("on this computer") && here.contains("https://a.b/authorize") && !here.contains("code")
 }

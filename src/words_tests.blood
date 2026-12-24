@@ -1,0 +1,195 @@
+/// Reads the program's own source, so that a text without German is found where it is written and
+/// not by the first person who comes across it.
+namespace vena
+
+/// A text in the source: what it says without its `${...}` parts, the call it is an argument of,
+/// and whether it is help for the command line, which is English.
+struct Literal { text: str, call: str, help: bool, line: u64 }
+
+/// One level of the source: code within brackets, or a text.
+struct Level { closer: u8, call: str, text: str }
+
+priv fn is_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// The name that ends right before `at`, or nothing.
+priv fn name_before(source: str, at: u64) -> str {
+    let start = at
+    while start > 0 && is_name(source.byte(start - 1)) { start -= 1 }
+    source[start..at].clone()
+}
+
+priv fn literals(source: str) -> Vec<Literal> {
+    let out: Vec<Literal> = []
+    let levels: Vec<Level> = [Level { closer: 0, call: "", text: "" }]
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == '\n' { line += 1 }
+        let top = levels.len() - 1
+        if levels[top].closer == '"' {
+            if b == '\\' {
+                i += 2
+                continue
+            }
+            if b == '$' && i + 1 < source.len() && source.byte(i + 1) == '{' {
+                levels.push(Level { closer: '}', call: "", text: "" })
+                i += 2
+                continue
+            }
+            if b == '"' {
+                let done = levels.pop() ?? Level { closer: 0, call: "", text: "" }
+                let around = levels[levels.len() - 1].call.clone()
+                out.push(Literal { text: done.text.clone(), call: around, help: done.call == "help", line })
+                i += 1
+                continue
+            }
+            let size: u64 = if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+            levels[top].text.push(source[i..i + size])
+            i += size
+            continue
+        }
+        if b == '/' && i + 1 < source.len() && source.byte(i + 1) == '/' {
+            while i < source.len() && source.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        // A quote or a bracket as a character is none.
+        if b == '\'' && i + 2 < source.len() && source.byte(i + 2) == '\'' {
+            i += 3
+            continue
+        }
+        if source[i..source.len()].starts_with("\"\"\"") {
+            // The long help, which has a test of its own.
+            i = (source.find_from("\"\"\"", i + 3) ?? source.len()) + 3
+            continue
+        }
+        if b == '"' {
+            let field = if i >= 6 && source[i - 6..i] == "help: " { "help" } else { "" }
+            levels.push(Level { closer: '"', call: field, text: "" })
+        } else if b == '(' { levels.push(Level { closer: ')', call: name_before(source, i), text: "" })
+        } else if b == '{' { levels.push(Level { closer: '}', call: levels[top].call.clone(), text: "" })
+        } else if b == levels[top].closer { let _ = levels.pop() ?? Level { closer: 0, call: "", text: "" } }
+        i += 1
+    }
+    out
+}
+
+/// Whether people would read this: it begins like a sentence, or has two words in a row.
+priv fn reads_like_text(s: str) -> bool {
+    let words = [part.clone() for part in s.split(" ") if is_word(part)]
+    if words.len() >= 2 { return true }
+    let t = s.trim()
+    t.len() >= 3 && t.byte(0) >= 'A' && t.byte(0) <= 'Z' && t.byte(1) >= 'a' && t.byte(1) <= 'z'
+}
+
+priv fn is_word(s: str) -> bool {
+    let letters: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { letters += 1 } else if b != '.' && b != ',' && b != ':' && b != '?' { return false }
+    }
+    letters >= 2
+}
+
+const SPOKEN: Vec<str> = ["src/tui.blood", "src/desk.blood", "src/shown.blood", "src/words.blood"]
+/// The same in both languages.
+const SAME: Vec<str> = ["audio", "video", "sticker", "Thread", "Threads", "Spaces", "Name    ", "space", ""]
+
+test "every text on screen has its German" {
+    provide { std.sys.Host } {
+        let missing: Vec<str> = []
+        // A table of pairs, with a test of its own below.
+        let table: Vec<str> = []
+        for (en, de) in EMOJI {
+            table.push(en.clone())
+            table.push(de.clone())
+        }
+        for file in SPOKEN {
+            let source = std.sys.Fs.read_text(file)?
+            let found = literals(source)
+            assert found.len() > 10
+            for l in found {
+                // `eprintln` speaks to the shell, before there is a screen.
+                if l.call != "w" && l.call != "eprintln" && !l.help && reads_like_text(l.text) && !table.contains(l.text) { missing.push("$file:${l.line}: ${l.text}") }
+            }
+        }
+        assert std.text.join(missing, "\n") == ""
+    }
+}
+
+test "the German is not empty and not the English again" {
+    provide { std.sys.Host } {
+        for file in SPOKEN {
+            let pairs = [l.clone() for l in literals(std.sys.Fs.read_text(file)?) if l.call == "w"]
+            assert pairs.len() % 2 == 0
+            let i: u64 = 0
+            while i < pairs.len() {
+                let (en, de) = (pairs[i].text.clone(), pairs[i + 1].text.clone())
+                if !SAME.contains(en) { assert !de.is_empty() && en != de }
+                i += 2
+            }
+        }
+    }
+}
+
+test "the reader of the source finds what it is meant to find" {
+    let found = literals("c.say(\"Not said\") // \"no\"\nc.say(w(\"a $${text_at(m, \"Key one\")} b\", \"c\"))\nParam { help: \"For the shell\" }")
+    let texts = [l.text.clone() for l in found]
+    assert texts == ["Not said", "Key one", "a  b", "c", "For the shell"]
+    assert found[0].call == "say" && found[1].call == "text_at" && found[2].call == "w" && found[4].help && found[4].line == 3
+    assert reads_like_text("Loading") && reads_like_text(" (in thread)") == false && reads_like_text("is on its way")
+    assert !reads_like_text("room_id") && !reads_like_text("verify_start")
+}
+
+/// The commands a help text names.
+priv fn commands(help: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in help.lines() {
+        for word in line.split(" ") { if word.starts_with("/") { out.push(word.clone()) } }
+    }
+    out
+}
+
+test "both help texts name the same commands, line by line" {
+    assert commands(HELP) == commands(HILFE) && commands(HELP).len() > 20
+    assert HELP.lines().len() == HILFE.lines().len()
+}
+
+test "every error the bridge can give has its German" {
+    provide { std.sys.Host } {
+        let codes: Vec<str> = []
+        for entry in std.sys.Fs.list("rust/src")? {
+            let source = std.sys.Fs.read_text("rust/src/${entry.name}")?
+            let at: u64 = 0
+            loop {
+                let next = source.find_from("::new(", at) ?? source.len()
+                if next == source.len() { break }
+                at = next + 6
+                // `OpError::new`, also where it is broken into lines or called `Self`.
+                let caller = source[if next > 7 { next - 7 } else { 0 }..next]
+                if !caller.ends_with("OpError") && !caller.ends_with("Self") { continue }
+                while at < source.len() && (source.byte(at) == ' ' || source.byte(at) == '\n') { at += 1 }
+                if at >= source.len() || source.byte(at) != '"' { continue }
+                let end = source.find_from("\"", at + 1) ?? source.len()
+                codes.push(source[at + 1..end].clone())
+            }
+        }
+        assert codes.contains("device_not_verified") && codes.contains("rate_limited") == false && codes.len() > 40
+        for code in ["rate_limited", "server", "network", "not_found"] { codes.push(code.clone()) }
+        for code in codes {
+            assert code == "internal" || error_words(code).en != "Something went wrong"
+        }
+    }
+}
+
+test "the locale chooses the language, in the order of POSIX" {
+    assert lang_of("de_DE.UTF-8") == .De && lang_of("de") == .De && lang_of("de-AT") == .De
+    for other in ["en_US.UTF-8", "C", "", "den_CA", "fr_FR"] { assert lang_of(other) == .En }
+}
+
+test "emoji to compare are called what other clients call them" {
+    assert EMOJI.len() == 64
+    for (en, de) in EMOJI { assert !en.is_empty() && !de.is_empty() }
+    let step = cursor(r#"{"emoji":[{"symbol":"🐶","name":"Dog"},{"symbol":"🔧","name":"Spanner"}]}"#)
+    assert emoji_line(step, .De) == "🐶 Hund   🔧 Schraubenschlüssel" && emoji_line(step) == "🐶 Dog   🔧 Spanner"
+}

@@ -1,0 +1,246 @@
+/// `vena serve`: the operations over HTTP, for services that want to write to and read from
+/// encrypted rooms without encrypting themselves.
+///
+/// What is offered, to whom and within which limits is decided by the same code as for MCP. The
+/// bridge does the sockets and lets nobody in without the token; here one loop turns each request
+/// into a call and each outcome into an answer, and never waits for either.
+namespace vena
+
+/// A request that was let in.
+pub struct Asked {
+    pub id: u64
+    pub method: str
+    pub path: str
+    /// `?account=` and `?room=`, for the event stream.
+    pub account: str = ""
+    pub room: str = ""
+    pub content_type: str = ""
+    /// The MCP version the client says it speaks.
+    pub protocol: str = ""
+    pub body: str = ""
+}
+
+/// What to do about it.
+pub enum Act {
+    Say { status: u64, body: str }
+    /// The path is right and the method is not.
+    Wrong { allow: str }
+    /// `rpc` is the ID of a call over MCP, and empty for others.
+    Run { op: str, args: str, policy: Policy, rpc: str }
+    /// Live events, for each account within its limits.
+    Follow { of: Vec<Policy>, args: str }
+}
+
+/// The status for an error, as far as HTTP has a word for it. The code in the body says more.
+pub fn http_status(code: str) -> u64 {
+    if code == "invalid_args" { return 400 }
+    if one_of(code, ["forbidden", "denied", "device_not_verified", "identity_changed", "password_required"]) { return 403 }
+    if code == "not_found" { return 404 }
+    if code == "ambiguous" { return 409 }
+    if code == "rate_limited" { return 429 }
+    if code == "network" || code == "server" { return 502 }
+    // Somebody has to log in on this computer; the client can only try again later.
+    if code == "busy" || code == "not_logged_in" { return 503 }
+    if code == "timeout" { return 504 }
+    500
+}
+
+priv fn failed(code: str, message: str) -> Act {
+    let r = Reply.failure(code, message)
+    .Say { status: http_status(code), body: outcome(r) }
+}
+
+priv fn is_json(content_type: str) -> bool {
+    let kind = content_type.split(";")[0].trim()
+    kind == "application/json" || kind == "Application/JSON"
+}
+
+pub fn route(offers: Vec<Offer>, a: Asked) -> Act {
+    if a.path == "/v1/openapi.json" {
+        return if a.method == "GET" { .Say { status: 200, body: openapi(offers) } } else { .Wrong("GET") }
+    }
+    if a.path == "/v1/events" {
+        return if a.method == "GET" { events(offers, a) } else { .Wrong("GET") }
+    }
+    let mcp = a.path == "/mcp"
+    if !mcp && !a.path.starts_with("/v1/") { return failed("not_found", "there is nothing here; see /v1/openapi.json") }
+    if a.method != "POST" { return .Wrong("POST") }
+    if !is_json(a.content_type) && !a.body.is_empty() {
+        return .Say { status: 415, body: outcome(Reply.failure("invalid_args", "the body must be sent as application/json")) }
+    }
+    if mcp { return over_mcp(offers, a) }
+    let name = a.path[4..a.path.len()].clone()
+    match prepare(offers, name, if a.body.trim().is_empty() { "{}" } else { a.body.clone() }) {
+        .Unknown => failed("not_found", "there is no operation `$name`; see /v1/openapi.json"),
+        .Refused(message) => failed("invalid_args", message),
+        .Ready { args, policy } => .Run { op: name, args, policy, rpc: "" },
+    }
+}
+
+/// One message of the Streamable HTTP transport. It is answered with JSON and needs no session:
+/// this server has nothing to say that was not asked for.
+priv fn over_mcp(offers: Vec<Offer>, a: Asked) -> Act {
+    if !a.protocol.is_empty() && !PROTOCOLS.contains(a.protocol) {
+        return failed("invalid_args", "this server does not speak MCP ${one_line(a.protocol)}")
+    }
+    match handle(offers, a.body) {
+        .Nothing => .Say { status: 202, body: "" },
+        .Answer(line) => {
+            let code = raw_at(cursor(raw_at(cursor(line), "error")), "code")
+            .Say { status: if code == "-32700" || code == "-32600" { 400 } else { 200 }, body: line }
+        },
+        .Run { id, op, args, policy } => .Run { op, args, policy, rpc: id },
+    }
+}
+
+priv fn events(offers: Vec<Offer>, a: Asked) -> Act {
+    let of: Vec<Policy> = []
+    for o in offers {
+        if a.account.is_empty() || a.account == o.policy.account { of.push(o.policy.clone()) }
+    }
+    if of.is_empty() { return failed("invalid_args", "`account` must be one of: ${std.text.join([o.policy.account.clone() for o in offers], ", ")}") }
+    // Names are for operations, which can look them up; an event stream only compares.
+    if !a.room.is_empty() && !a.room.starts_with("!") { return failed("invalid_args", "`room` must be a room ID, starting with !") }
+    .Follow { of, args: if a.room.is_empty() { "{}" } else { "{\"room\":${quote(a.room)}}" } }
+}
+
+/// The API as this server offers it, read from the table of operations.
+pub fn openapi(offers: Vec<Offer>) -> str {
+    let paths: Vec<str> = []
+    let failure = "\"default\":{\"description\":\"It failed; `error.code` says how\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Error\"}}}}"
+    for known in ops() {
+        if offered(offers, known) is .Some(op) {
+            let end = op.help.find(".") ?? op.help.len()
+            paths.push("${quote("/v1/${op.name}")}:{\"post\":{\"operationId\":${quote(op.name)},\"summary\":${quote(op.help[0..end])},\"description\":${quote(op.help)},\"requestBody\":{\"required\":${needs_body(op)},\"content\":{\"application/json\":{\"schema\":${op.schema()}}}},\"responses\":{\"200\":{\"description\":\"Done\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}},$failure}}}")
+        }
+    }
+    let query: Vec<str> = ["{\"name\":\"account\",\"in\":\"query\",\"description\":\"Only this account\",\"schema\":{\"type\":\"string\"}}", "{\"name\":\"room\",\"in\":\"query\",\"description\":\"Only this room, by its ID\",\"schema\":{\"type\":\"string\"}}"]
+    paths.push("\"/v1/events\":{\"get\":{\"operationId\":\"events\",\"summary\":\"Live events\",\"description\":\"Live events as Server-Sent Events, one JSON object in each `data`. A `gap` means that some were missed.\",\"parameters\":[${std.text.join(query, ",")}],\"responses\":{\"200\":{\"description\":\"The stream\",\"content\":{\"text/event-stream\":{\"schema\":{\"type\":\"string\"}}}},$failure}}}")
+    let error = "\"Error\":{\"type\":\"object\",\"required\":[\"error\"],\"properties\":{\"error\":{\"type\":\"object\",\"required\":[\"code\",\"message\",\"retryable\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"hint\":{\"type\":\"string\"},\"retryable\":{\"type\":\"boolean\"}}}}}"
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Vena\",\"version\":\"$VERSION\",\"description\":${quote(INSTRUCTIONS)}},\"security\":[{\"token\":[]}],\"paths\":{${std.text.join(paths, ",")}},\"components\":{\"securitySchemes\":{\"token\":{\"type\":\"http\",\"scheme\":\"bearer\"}},\"schemas\":{$error}}}"
+}
+
+priv fn needs_body(op: Op) -> bool {
+    for p in op.params { if p.required { return true } }
+    false
+}
+
+/// The answer to request `id`, as the bridge takes it.
+pub fn told(id: u64, status: u64, body: str, allow: str = "") -> str {
+    let more = if allow.is_empty() { "" } else { ",\"allow\":${quote(allow)}" }
+    "{\"id\":$id,\"status\":$status,\"body\":${quote(body)}$more}"
+}
+
+/// The outcome of an operation as the answer to the request that `tag` names.
+pub fn finished(tag: std.json.Cursor, reply: Reply, account: str) -> str {
+    let id = number_at(tag, "http")
+    let rpc = raw_at(tag, "rpc")
+    if rpc != "null" { return told(id, 200, result_line(rpc, tool_result(reply, account))) }
+    told(id, if reply.ok { 200 } else { http_status(reply.code()) }, outcome(reply, account))
+}
+
+priv fn request_of(e: std.json.Cursor) -> Asked {
+    let query = cursor(raw_at(e, "query"))
+    Asked {
+        id: number_at(e, "id"), method: text_at(e, "method"), path: text_at(e, "path")
+        account: text_at(query, "account"), room: text_at(query, "room")
+        content_type: text_at(e, "content_type"), protocol: text_at(e, "protocol"), body: text_at(e, "body")
+    }
+}
+
+priv fn act(offers: Vec<Offer>, a: Asked) needs { Bridge } {
+    match route(offers, a) {
+        .Say { status, body } => respond(told(a.id, status, body)),
+        .Wrong { allow } => respond(told(a.id, 405, outcome(Reply.failure("invalid_args", "this path takes $allow")), allow)),
+        .Run { op, args, policy, rpc } => {
+            let call = if rpc.is_empty() { "" } else { ",\"rpc\":$rpc" }
+            submit("{\"http\":${a.id}$call}", op, args, policy)
+        },
+        .Follow { of, args } => {
+            let all = ["{\"args\":$args,${caller(p)}}" for p in of]
+            respond("{\"id\":${a.id},\"follow\":[${std.text.join(all, ",")}]}")
+        },
+    }
+}
+
+/// The options that are about the server and not about an account. They may stand anywhere, so they
+/// are taken out before the rest is given to the accounts.
+pub struct Listening {
+    pub listen: str = "127.0.0.1:8420"
+    pub hosts: Vec<str> = []
+    pub rest: Vec<Section> = []
+}
+
+pub fn listening(sections: Vec<Section>) -> Listening fails { Usage } {
+    let out = Listening {}
+    for s in sections {
+        let mine: Vec<str> = []
+        let i: u64 = 0
+        while i < s.words.len() {
+            let word = s.words[i].clone()
+            i += 1
+            let eq = word.find("=") ?? word.len()
+            let name = word[0..eq].clone()
+            if name != "--listen" && name != "--host" {
+                mine.push(word)
+                continue
+            }
+            let value = if eq < word.len() { word[eq + 1..word.len()].clone() } else {
+                if i >= s.words.len() { fail Usage { message: "`$name` needs a value" } }
+                i += 1
+                s.words[i - 1].clone()
+            }
+            if name == "--listen" { out.listen = value } else { out.hosts.push(value) }
+        }
+        out.rest.push(Section { account: s.account.clone(), words: mine })
+    }
+    out
+}
+
+pub fn serve(accounts: Vec<Account>, sections: Vec<Section>, signals: std.sys.SignalWatcher, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { Usage } {
+    let l = listening(sections)?
+    let offers = options("serve", accounts, l.rest)?
+    let several = offers.len() > 1
+    let token = std.sys.Env.var("VENA_SERVE_TOKEN") ?? ""
+    let hosts = [quote(h) for h in l.hosts]
+    let started = serve_on("{\"listen\":${quote(l.listen)},\"token\":${quote(token)},\"hosts\":[${std.text.join(hosts, ",")}]}")
+    if !started.ok {
+        Bridge.close()
+        return complain(started, json)
+    }
+    let about = cursor(started.data)
+    let file = text_at(about, "token_file")
+    for o in offers { std.sys.Stdio.eprintln("vena: ${o.describe()}") }
+    std.sys.Stdio.eprintln(one_line("vena: serving on http://${text_at(about, "address")}, with the token ${if file.is_empty() { "from VENA_SERVE_TOKEN" } else { "in $file" }}"))
+    if !flag_at(about, "local") {
+        std.sys.Stdio.eprintln("vena: others on the network can reach this. It is not encrypted: put a proxy with HTTPS in front of it")
+    }
+    let open = true
+    while open {
+        let event = next_event(200)
+        if !event.is_empty() { step(offers, event, several) }
+        // The loop looks up at least every 200 ms, which is soon enough to stop.
+        open = (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .None
+    }
+    // Everything under way is finished and answered; what comes now is turned away by the bridge.
+    Bridge.close()
+    loop {
+        let event = next_event(0)
+        if event.is_empty() { break }
+        if text_at(cursor(event), "type") == "http" {
+            respond(told(number_at(cursor(event), "id"), 503, outcome(Reply.failure("busy", "the server is closing"))))
+        } else { step(offers, event, several) }
+    }
+    Bridge.hang_up()
+    0
+}
+
+priv fn step(offers: Vec<Offer>, event: str, several: bool) needs { Bridge } {
+    let e = cursor(event)
+    let kind = text_at(e, "type")
+    if kind == "http" {
+        act(offers, request_of(e))
+    } else if kind == "reply" {
+        respond(finished(cursor(raw_at(e, "tag")), Reply.parse(raw_at(e, "reply")), if several { text_at(e, "account") } else { "" }))
+    }
+}

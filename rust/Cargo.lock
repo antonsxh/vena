@@ -4001,14 +4001,19 @@ dependencies = [
  "dunce",
  "futures-util",
  "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "matrix-sdk",
+ "matrix-sdk-base",
  "mime_guess",
  "qrcode",
  "rqrr",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

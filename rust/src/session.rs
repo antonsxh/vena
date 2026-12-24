@@ -19,9 +19,16 @@ use matrix_sdk::{
         },
     },
     config::{RequestConfig, SyncSettings},
+    deserialized_responses::TimelineEvent,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
-        api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
+        api::client::{
+            discovery::get_authorization_server_metadata::v1::{
+                AuthorizationServerMetadata, GrantType,
+            },
+            filter::FilterDefinition,
+            sync::sync_events::v3::Filter,
+        },
         events::StateEventType,
         push::Action,
         serde::Raw,
@@ -32,7 +39,9 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
     sync::RoomUpdates,
+    utils::local_server::LocalServerBuilder,
 };
+use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -42,12 +51,14 @@ use tokio::{
 
 use crate::{
     error::{OpError, chain},
-    platform, timeline,
+    packs::ROOM_PACKS,
+    platform, timeline, trust,
     verify::Flows,
 };
 
 /// The first sync of a large account is slow; later ones answer at once.
 const FIRST_SYNC: Duration = Duration::from_secs(300);
+const IN_BROWSER: Duration = Duration::from_secs(900);
 const LONG_POLL: Duration = Duration::from_secs(30);
 
 /// What is kept between runs, in `session.json`, readable by the user only.
@@ -61,6 +72,9 @@ struct Saved {
     /// so an account keeps to the kind it began with.
     #[serde(default)]
     sliding: bool,
+    /// Whether room keys also go to devices their owner has not signed: the person's own choice.
+    #[serde(default)]
+    share_with_all: bool,
     /// One of the two, by how the account logged in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<MatrixSession>,
@@ -105,6 +119,7 @@ enum Sync {
 pub struct Session {
     pub client: Client,
     pub me: String,
+    pub share_with_all: bool,
     pub flows: Flows,
     activity: Activity,
     sync: watch::Receiver<Sync>,
@@ -159,8 +174,10 @@ pub enum Credentials {
     },
     Token(String),
     Sso,
-    /// Shows a code to confirm in a browser on any device.
-    OAuth,
+    /// Shows a code to confirm in a browser on any device, or uses one on this computer.
+    OAuth {
+        browser: bool,
+    },
 }
 
 /// 32 random bytes as hex.
@@ -183,7 +200,7 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Writes a private file whole or not at all.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     let _ = std::fs::remove_file(&temporary);
     let mut options = std::fs::OpenOptions::new();
@@ -200,6 +217,7 @@ async fn build(
     store: &Path,
     store_key: &str,
     sync: VersionBuilder,
+    share_with_all: bool,
 ) -> Result<Client, OpError> {
     // A key and not a passphrase: stretching one took over a second in every process.
     let key = from_hex(store_key)
@@ -218,6 +236,11 @@ async fn build(
         .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
         .sliding_sync_version_builder(sync)
         .handle_refresh_tokens()
+        .with_room_key_recipient_strategy(if share_with_all {
+            CollectStrategy::AllDevices
+        } else {
+            CollectStrategy::IdentityBasedStrategy
+        })
         .with_encryption_settings(EncryptionSettings {
             auto_enable_cross_signing: true,
             backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
@@ -254,7 +277,8 @@ impl Session {
         let Some(saved) = saved else { return Ok(None) };
         let sync = if saved.sliding { VersionBuilder::Unstable } else { VersionBuilder::None };
         let store = data_dir.join(&saved.store);
-        let client = build(&saved.homeserver, &store, &saved.store_key, sync).await?;
+        let client =
+            build(&saved.homeserver, &store, &saved.store_key, sync, saved.share_with_all).await?;
         keep_tokens(&client, data_dir)?;
         if let Some(session) = saved.oauth {
             client.oauth().restore_session(session, RoomLoadSettings::default()).await?;
@@ -263,7 +287,7 @@ impl Session {
         } else {
             return Err(OpError::new("internal", "session.json holds no session"));
         }
-        Ok(Some(Self::run(client, events)))
+        Ok(Some(Self::run(client, saved.share_with_all, events)))
     }
 
     pub async fn login(
@@ -280,10 +304,12 @@ impl Session {
         let folder = data_dir.join(&store);
         let result = async {
             let discover = if classic { VersionBuilder::None } else { VersionBuilder::Discover };
-            let client = match build(homeserver, &folder, &store_key, discover).await {
+            let client = match build(homeserver, &folder, &store_key, discover, false).await {
                 Ok(client) => client,
                 // Not every server has it, and the classic sync works everywhere.
-                Err(_) => build(homeserver, &folder, &store_key, VersionBuilder::None).await?,
+                Err(_) => {
+                    build(homeserver, &folder, &store_key, VersionBuilder::None, false).await?
+                }
             };
             let auth = client.matrix_auth();
             if matches!(credentials, Credentials::Password { .. }) {
@@ -300,21 +326,23 @@ impl Session {
                 }
                 Credentials::Sso => {
                     let events = events.clone();
-                    auth.login_sso(|url| async move {
-                        let _ = events
-                            .send(Arc::new(json!({ "type": "login", "kind": "sso", "url": url })));
-                        Ok(())
-                    })
-                    .initial_device_display_name(device_name)
-                    .await?;
+                    let login = auth
+                        .login_sso(|url| async move {
+                            let step = json!({ "type": "login", "kind": "sso", "url": url });
+                            let _ = events.send(Arc::new(step));
+                            Ok(())
+                        })
+                        .initial_device_display_name(device_name);
+                    in_browser(login.into_future()).await??;
                 }
-                Credentials::OAuth => oauth_login(&client, &events).await?,
+                Credentials::OAuth { browser } => oauth_login(&client, *browser, &events).await?,
             }
             let saved = Saved {
                 homeserver: client.homeserver().to_string(),
                 store: store.clone(),
                 store_key: store_key.clone(),
                 sliding: !matches!(client.sliding_sync_version(), Version::None),
+                share_with_all: false,
                 session: None,
                 oauth: None,
             };
@@ -328,7 +356,7 @@ impl Session {
         }
         .await;
         match result {
-            Ok(client) => Ok(Self::run(client, events)),
+            Ok(client) => Ok(Self::run(client, false, events)),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&folder);
                 Err(error)
@@ -358,14 +386,25 @@ impl Session {
         Ok(())
     }
 
-    fn run(client: Client, events: broadcast::Sender<Arc<Value>>) -> Arc<Self> {
+    /// Writes down who gets room keys. It takes effect when the account is opened again.
+    pub fn choose_sharing(data_dir: &Path, with_all: bool) -> Result<(), OpError> {
+        let mut saved = Saved::read(data_dir)?.ok_or_else(OpError::not_logged_in)?;
+        saved.share_with_all = with_all;
+        saved.write(data_dir)
+    }
+
+    fn run(
+        client: Client,
+        share_with_all: bool,
+        events: broadcast::Sender<Arc<Value>>,
+    ) -> Arc<Self> {
         let (state, sync) = watch::channel(Sync::Starting);
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
         let flows = Flows::new(&client, events.clone());
         let task =
             tokio::spawn(keep_synced(client.clone(), me.clone(), activity.clone(), state, events));
-        Arc::new(Self { client, me, flows, activity, sync, task })
+        Arc::new(Self { client, me, share_with_all, flows, activity, sync, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -418,7 +457,7 @@ async fn needs_password_login(client: &Client) -> Result<(), OpError> {
     let error = OpError::new("invalid_args", "this server takes no passwords from other programs");
     let sso = types.iter().any(|flow| flow.login_type() == "m.login.sso");
     Err(if client.oauth().server_metadata().await.is_ok() {
-        error.hint("log in with `--oauth`, and confirm in a browser on any device")
+        error.hint("log in with `--oauth`, and confirm in a browser")
     } else if sso {
         error.hint("log in with `--sso`, through a browser on this computer")
     } else {
@@ -426,26 +465,44 @@ async fn needs_password_login(client: &Client) -> Result<(), OpError> {
     })
 }
 
-async fn oauth_login(
-    client: &Client,
-    events: &broadcast::Sender<Arc<Value>>,
-) -> Result<(), OpError> {
-    let failed = |e: &dyn std::error::Error| {
-        OpError::new("forbidden", format!("the login was not completed: {}", chain(e)))
-    };
+/// Whether the accounts of this server can be confirmed on any device with a code.
+fn has_device_codes(metadata: &AuthorizationServerMetadata) -> bool {
+    metadata.device_authorization_endpoint.is_some()
+        && metadata.grant_types_supported.contains(&GrantType::DeviceCode)
+}
+
+fn not_completed(e: &dyn std::error::Error) -> OpError {
+    OpError::new("forbidden", format!("the login was not completed: {}", chain(e)))
+}
+
+fn registration(grant: OAuthGrantType) -> Result<ClientRegistrationData, OpError> {
     let home = "https://github.com/antonsxh/vena".parse();
     let home = home.map_err(|_| OpError::new("internal", "the client address is no URL"))?;
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::DeviceCode],
-        Localized::new(home, []),
-    );
+    let mut metadata =
+        ClientMetadata::new(ApplicationType::Native, vec![grant], Localized::new(home, []));
     metadata.client_name = Some(Localized::new("Vena".to_owned(), []));
     let metadata = Raw::new(&metadata).map_err(|e| OpError::new("internal", e.to_string()))?;
-    let registration = ClientRegistrationData::new(metadata);
+    Ok(ClientRegistrationData::new(metadata))
+}
+
+/// With a code where the server has them, because that works from any device. Otherwise, or if
+/// `browser` says so, through a browser on this computer.
+async fn oauth_login(
+    client: &Client,
+    browser: bool,
+    events: &broadcast::Sender<Arc<Value>>,
+) -> Result<(), OpError> {
+    let metadata = client.oauth().server_metadata().await.map_err(|e| {
+        OpError::new("invalid_args", format!("this server has no OAuth: {}", chain(&e)))
+            .hint("`--sso` may work, or a password")
+    })?;
+    if browser || !has_device_codes(&metadata) {
+        return redirect_login(client, events).await;
+    }
+    let registration = registration(OAuthGrantType::DeviceCode)?;
     let login = client.oauth().login_with_device_code(None, Some(registration), None).await;
     let login = login.map_err(|e| {
-        failed(&e).hint("without device codes on the server, `--sso` may work, or a password")
+        not_completed(&e).hint("`--oauth --browser` logs in through a browser on this computer")
     })?;
     // The complete address carries the code already.
     let url = login.verification_uri_complete().unwrap_or(login.verification_uri());
@@ -454,7 +511,33 @@ async fn oauth_login(
         "qr": crate::verify::modules(url.as_str().as_bytes()),
     });
     let _ = events.send(Arc::new(step));
-    login.finish().await.map_err(|e| failed(&e))
+    login.finish().await.map_err(|e| not_completed(&e))
+}
+
+/// The browser comes back to a port of ours with a code, which only this login can use.
+async fn redirect_login(
+    client: &Client,
+    events: &broadcast::Sender<Arc<Value>>,
+) -> Result<(), OpError> {
+    let oauth = client.oauth();
+    let (address, answer) = LocalServerBuilder::new().spawn().await?;
+    let grant = OAuthGrantType::AuthorizationCode { redirect_uris: vec![address.clone()] };
+    let login = oauth.login(address, None, Some(registration(grant)?), None).build().await;
+    let login = login.map_err(|e| not_completed(&e))?;
+    let _ = events
+        .send(Arc::new(json!({ "type": "login", "kind": "browser", "url": login.url.as_str() })));
+    let query = in_browser(answer.into_future()).await?;
+    let query = query.ok_or_else(|| {
+        OpError::new("forbidden", "the browser came back without an answer from the server")
+    })?;
+    oauth.finish_login(query.into()).await.map_err(|e| not_completed(&e))
+}
+
+/// Waits for a person at a browser, but not for one who gave up: nobody else could log in then.
+async fn in_browser<T>(answer: impl Future<Output = T>) -> Result<T, OpError> {
+    timeout(IN_BROWSER, answer)
+        .await
+        .map_err(|_| OpError::new("timeout", "nobody finished the login in the browser"))
 }
 
 /// Writes renewed tokens down before they are used: the server forgets the old ones, so a crash in
@@ -509,10 +592,12 @@ impl Source {
         if matches!(client.sliding_sync_version(), Version::None) {
             return Ok(Self::Classic);
         }
+        let state = STATE.iter().map(|(kind, key)| (kind.clone(), (*key).to_owned()));
+        let packs = ROOM_PACKS.map(|kind| (StateEventType::from(kind), "*".to_owned()));
         let list = SlidingSyncList::builder("all")
             .sync_mode(SlidingSyncMode::new_growing(50))
             .timeline_limit(20)
-            .required_state(STATE.iter().map(|(k, v)| (k.clone(), (*v).to_owned())).collect());
+            .required_state(state.chain(packs).collect());
         let updates = client.subscribe_to_all_room_updates();
         let sync = client
             .sliding_sync("vena")
@@ -652,10 +737,22 @@ async fn publish(
             let gap = json!({ "type": "gap", "room_id": room_id, "room_name": name });
             let _ = events.send(Arc::new(gap));
         }
-        for event in &update.timeline.events {
-            let Ok(raw) = event.raw().deserialize_as_unchecked::<Value>() else { continue };
+        // Most rounds bring nothing but state and receipts, which need no look at the senders.
+        let wanted: Vec<TimelineEvent> = update
+            .timeline
+            .events
+            .iter()
+            .filter(|event| {
+                let raw = event.raw().deserialize_as_unchecked::<Value>();
+                raw.is_ok_and(|raw| timeline::classify(&raw, me).is_some())
+            })
+            .cloned()
+            .collect();
+        let marked = if wanted.is_empty() { Vec::new() } else { trust::mark(&room, &wanted).await };
+        for (event, raw) in wanted.iter().zip(marked) {
             if let Some(item) = timeline::classify(&raw, me) {
                 let mut live = timeline::live(item, room_id.as_str(), &name);
+                live["proven"] = json!(!trust::is_doubtful(&raw));
                 // What the account's push rules say, so that muted rooms stay quiet.
                 if raw["sender"] != me
                     && event.push_actions().is_some_and(|a| a.iter().any(Action::should_notify))
@@ -693,6 +790,32 @@ pub async fn room_name(room: &Room) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codes_are_used_only_where_the_server_has_them() {
+        let server = |more: Value| {
+            let mut metadata = json!({
+                "issuer": "https://hs/", "authorization_endpoint": "https://hs/authorize",
+                "token_endpoint": "https://hs/token", "registration_endpoint": "https://hs/register",
+                "revocation_endpoint": "https://hs/revoke", "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+            });
+            metadata.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<AuthorizationServerMetadata>(metadata).unwrap()
+        };
+        assert!(!has_device_codes(&server(json!({}))));
+        let grants = json!([
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code"
+        ]);
+        assert!(!has_device_codes(&server(json!({ "grant_types_supported": grants }))));
+        assert!(has_device_codes(&server(json!({
+            "grant_types_supported": grants, "device_authorization_endpoint": "https://hs/device",
+        }))));
+    }
 
     #[test]
     fn keys_survive_being_written_down() {

@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="vena-", dir=None if os.name == "nt" els
     assert len(json.loads(run("schema"))["operations"]) > 20
 
     status = json.loads(run("--home", str(home), "status"))
-    assert status["logged_in"] is False and Path(status["data_dir"]) == home, status
+    assert status["logged_in"] is False and os.path.samefile(status["data_dir"], home), status
     assert json.loads(run("--home", str(home), "rooms", code=3))["error"]["code"] == "not_logged_in"
     assert json.loads(run("--home", str(home), "nonsense", code=2))["error"]["code"] == "invalid_args"
 
@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="vena-", dir=None if os.name == "nt" els
     base = Path(folder) / "base"
     clean = {"VENA_HOME": "", "XDG_DATA_HOME": "", "HOME": str(base), "LOCALAPPDATA": str(base) if os.name == "nt" else ""}
     where = json.loads(run("status", env=clean))["data_dir"]
-    assert Path(where) == (base / "vena" if os.name == "nt" else base / ".local/share/vena"), where
+    assert os.path.samefile(where, base / ("vena" if os.name == "nt" else ".local/share/vena")), where
 
     # The server holds the lock, so other processes can only have their answers from it.
     host = mcp(home)

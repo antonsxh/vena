@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::trust::{self, EDIT_MARK, MARK, OPEN_ROOM, WITHHELD};
+
 /// The poll field of an event, under its stable or its older name.
 fn poll<'a>(content: &'a Value, part: &str) -> Option<&'a Value> {
     content
@@ -86,6 +88,11 @@ pub fn tally(start: &Value, related: &[Value], me: &str) -> Option<Value> {
     out["question"] = json!(question);
     out["voters"] = json!(votes.values().filter(|(_, chosen)| !chosen.is_empty()).count());
     out["ended"] = json!(end.is_some());
+    // Votes are only as good as the devices they came from.
+    let doubtful = related.iter().filter(|e| mark(e, MARK).is_some()).count();
+    if doubtful > 0 {
+        out["unverified_votes"] = json!(doubtful);
+    }
     Some(out)
 }
 
@@ -98,6 +105,8 @@ pub enum Item {
         sender: String,
         body: String,
         event_id: String,
+        /// Why its sender is in doubt.
+        doubt: Option<Value>,
     },
     Reaction {
         target: String,
@@ -114,6 +123,64 @@ pub enum Item {
         target: String,
         sender: String,
     },
+}
+
+/// What a reaction shows. A custom emoji is an address, which says nothing to a reader; its
+/// shortcode always keeps its colons, so that it cannot pass for a common emoji.
+fn reaction_key(content: &Value) -> Option<String> {
+    let key = text(content, "/m.relates_to/key")?;
+    if !key.starts_with("mxc://") {
+        return Some(key.into());
+    }
+    let named =
+        text(content, "/shortcode").or_else(|| text(content, "/com.beeper.reaction.shortcode"));
+    let name: String = named.unwrap_or_default().trim_matches(':').chars().take(100).collect();
+    Some(format!(":{}:", if name.is_empty() { "custom emoji" } else { &name }))
+}
+
+/// The value of an attribute in an HTML tag, with the few entities that occur in names.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(at) = rest.find(name) {
+        let (before, after) = (&rest[..at], &rest[at + name.len()..]);
+        rest = after;
+        let quoted = after.trim_start().strip_prefix('=').map(str::trim_start);
+        if !before.ends_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(quoted) = quoted else { continue };
+        let Some(quote) = quoted.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let value = quoted[1..].split(quote).next()?;
+        let value = value.replace("&quot;", "\"").replace("&#39;", "'");
+        return Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+    }
+    None
+}
+
+/// The custom emoji of a message, by shortcode and address. Pictures in the text that are none, or
+/// that lead somewhere else than to a homeserver, are left out.
+fn custom_emoji(content: &Value) -> Vec<(String, String)> {
+    let html = text(content, "/formatted_body").unwrap_or_default();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in html.split("<img").skip(1).take(200) {
+        let tag = part.split('>').next().unwrap_or_default();
+        let marked = tag.contains("data-mx-emoticon") || tag.contains("data-mx-emote");
+        let url = attribute(tag, "src").filter(|url| marked && url.starts_with("mxc://"));
+        let Some(url) = url else { continue };
+        let name = attribute(tag, "title").or_else(|| attribute(tag, "alt")).unwrap_or_default();
+        let name: String = name.trim_matches(':').chars().take(100).collect();
+        if !name.is_empty() && !out.iter().any(|(_, known)| *known == url) && out.len() < 50 {
+            out.push((name, url));
+        }
+    }
+    out
+}
+
+/// Why the sender of an event is in doubt, where that is worth telling.
+fn mark(event: &Value, key: &str) -> Option<Value> {
+    text(event, &format!("/{key}")).filter(|code| *code != OPEN_ROOM).map(trust::describe)
 }
 
 fn text<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
@@ -169,7 +236,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         return Some(Item::Reaction {
             target: target?.into(),
             sender: sender.into(),
-            key: text(content, "/m.relates_to/key")?.into(),
+            key: reaction_key(content)?,
             event_id: event_id.into(),
         });
     }
@@ -180,6 +247,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
             sender: sender.into(),
             body: body.into(),
             event_id: event_id.into(),
+            doubt: mark(event, MARK),
         });
     }
 
@@ -207,7 +275,23 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     let reply_to = text(content, "/m.relates_to/m.in_reply_to/event_id");
     let body = if reply_to.is_some() { strip_reply_fallback(body) } else { body };
     out.insert("type".into(), json!(label));
-    out.insert("body".into(), json!(body));
+    let emoji = custom_emoji(content);
+    // Some clients put the address of the picture where the text for others belongs.
+    let shown = emoji
+        .iter()
+        .fold(body.to_owned(), |body, (name, url)| body.replace(url, &format!(":{name}:")));
+    out.insert("body".into(), json!(shown));
+    if !emoji.is_empty() {
+        let list: Vec<Value> =
+            emoji.iter().map(|(name, url)| json!({ "shortcode": name, "url": url })).collect();
+        out.insert("emoji".into(), json!(list));
+    }
+    if let Some(doubt) = mark(event, MARK) {
+        out.insert("unverified".into(), doubt);
+    }
+    if let Some(reason) = event.get(WITHHELD) {
+        out.insert("withheld".into(), reason.clone());
+    }
     if let Some((_, answers)) = &asked {
         out.insert("poll".into(), answers.clone());
     }
@@ -246,6 +330,9 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     {
         out.insert("body".into(), json!(body));
         out.insert("edited".into(), json!(true));
+        if let Some(doubt) = mark(event, EDIT_MARK) {
+            out.entry("unverified").or_insert(doubt);
+        }
     }
     Some(Item::Message(Value::Object(out)))
 }
@@ -266,11 +353,17 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
     for item in items {
         match item {
-            Item::Edit { target, sender, body, .. } => {
+            Item::Edit { target, sender, body, doubt, .. } => {
                 let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
                 if let Some(message) = found.filter(|m| m["sender"] == sender.as_str()) {
                     message["body"] = json!(body);
                     message["edited"] = json!(true);
+                    // The text shown is the edit's, and so is the doubt.
+                    if let Some(doubt) = doubt
+                        && message.get("unverified").is_none()
+                    {
+                        message["unverified"] = doubt;
+                    }
                 }
             }
             Item::Reaction { target, key, sender, .. } => {
@@ -295,9 +388,16 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
 pub fn live(item: Item, room_id: &str, room_name: &str) -> Value {
     let mut out = match item {
         Item::Message(message) => json!({ "type": "message", "message": message }),
-        Item::Edit { target, sender, body, event_id } => json!({
-            "type": "edit", "target": target, "sender": sender, "body": body, "event_id": event_id
-        }),
+        Item::Edit { target, sender, body, event_id, doubt } => {
+            let mut edit = json!({
+                "type": "edit", "target": target, "sender": sender, "body": body,
+                "event_id": event_id,
+            });
+            if let Some(doubt) = doubt {
+                edit["unverified"] = doubt;
+            }
+            edit
+        }
         Item::Reaction { target, sender, key, event_id } => json!({
             "type": "reaction", "target": target, "sender": sender, "key": key, "event_id": event_id
         }),
@@ -420,6 +520,25 @@ mod tests {
     }
 
     #[test]
+    fn custom_emoji_read_as_their_shortcode() {
+        let mut custom = reaction("$2", "@b:hs", "$1", "mxc://hs/1");
+        custom["content"]["shortcode"] = json!(":blob:");
+        // Someone calls a picture a thumb up.
+        let mut false_friend = reaction("$3", "@b:hs", "$1", "mxc://hs/2");
+        false_friend["content"]["com.beeper.reaction.shortcode"] = json!("👍");
+        let nameless = reaction("$4", "@b:hs", "$1", "mxc://hs/3");
+        let mut said = message("$1", "@a:hs", "hi mxc://hs/1");
+        said["content"]["formatted_body"] = json!(
+            "hi <img data-mx-emoticon alt=\"a &quot;blob&quot;\" src='mxc://hs/1' title=\":blob:\" />\
+             <img src=\"mxc://hs/9\" title=\"no emoji\"><img data-mx-emoticon src=\"https://evil/\" title=\"x\">"
+        );
+        let got = &fold(&[said, custom, false_friend, nameless], ME)[0];
+        assert_eq!(got["body"], "hi :blob:");
+        assert_eq!(got["emoji"], json!([{"shortcode": "blob", "url": "mxc://hs/1"}]));
+        assert_eq!(got["reactions"], json!({":blob:": 1, ":👍:": 1, ":custom emoji:": 1}));
+    }
+
+    #[test]
     fn redacted_messages_disappear() {
         let redaction = json!({"type": "m.room.redaction", "event_id": "$2", "sender": "@a:hs",
                                "redacts": "$1", "content": {}});
@@ -535,6 +654,43 @@ mod tests {
         let got = fold(&[image, related("$2", "@a:hs", "m.room.encrypted", json!({}))], ME);
         assert_eq!(got[0]["media"], json!({"filename": "a.png", "mime": "image/png", "size": 3}));
         assert_eq!(got[1]["type"], "undecryptable");
+    }
+
+    #[test]
+    fn doubts_about_the_sender_follow_the_text_that_is_shown() {
+        let mut doubtful = message("$1", "@a:hs", "pay me");
+        doubtful[MARK] = json!("unsigned_device");
+        let got = &fold(&[doubtful], ME)[0];
+        assert_eq!(got["unverified"]["code"], "unsigned_device");
+        assert!(got["unverified"]["warning"].as_str().unwrap().contains("not verified"));
+
+        // An honest message with a doubtful edit is doubtful.
+        let mut forged = edit("$2", "@a:hs", "$1", "new");
+        forged[MARK] = json!("not_encrypted");
+        let got = &fold(&[message("$1", "@a:hs", "old"), forged], ME)[0];
+        assert_eq!(
+            (&got["body"], &got["unverified"]["code"]),
+            (&json!("new"), &json!("not_encrypted"))
+        );
+
+        let mut bundled = message("$1", "@a:hs", "old");
+        bundled["unsigned"] = json!({"m.relations": {"m.replace": {
+            "sender": "@a:hs", "content": {"m.new_content": {"body": "new"}}}}});
+        bundled[EDIT_MARK] = json!("not_encrypted");
+        assert_eq!(fold(&[bundled], ME)[0]["unverified"]["code"], "not_encrypted");
+
+        // Where nothing is encrypted, a warning on every message would say nothing.
+        let mut open = message("$1", "@a:hs", "hi");
+        open[MARK] = json!(OPEN_ROOM);
+        assert_eq!(fold(&[open], ME)[0].get("unverified"), None);
+    }
+
+    #[test]
+    fn doubtful_votes_are_counted_apart() {
+        let mut odd = vote("@b:hs", 2, &["x"]);
+        odd[MARK] = json!("not_encrypted");
+        let got = tally(&ask("disclosed", 1), &[odd, vote(ME, 3, &["x"])], ME).unwrap();
+        assert_eq!(got["unverified_votes"], 1);
     }
 
     #[test]
