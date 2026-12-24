@@ -52,6 +52,7 @@ use tokio::{
 
 use crate::{
     error::{OpError, chain},
+    packs::ROOM_PACKS,
     timeline, trust,
     verify::Flows,
 };
@@ -572,10 +573,12 @@ impl Source {
         if matches!(client.sliding_sync_version(), Version::None) {
             return Ok(Self::Classic);
         }
+        let state = STATE.iter().map(|(kind, key)| (kind.clone(), (*key).to_owned()));
+        let packs = ROOM_PACKS.map(|kind| (StateEventType::from(kind), "*".to_owned()));
         let list = SlidingSyncList::builder("all")
             .sync_mode(SlidingSyncMode::new_growing(50))
             .timeline_limit(20)
-            .required_state(STATE.iter().map(|(k, v)| (k.clone(), (*v).to_owned())).collect());
+            .required_state(state.chain(packs).collect());
         let updates = client.subscribe_to_all_room_updates();
         let sync = client
             .sliding_sync("vena")

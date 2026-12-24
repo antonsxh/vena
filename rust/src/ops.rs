@@ -35,6 +35,7 @@ use matrix_sdk::{
             receipt::{ReceiptThread, ReceiptType},
             relation::{Annotation, RelationType},
             room::{
+                MediaSource,
                 encryption::RoomEncryptionEventContent,
                 message::{
                     AddMentions, MessageType, ReplyWithinThread, RoomMessageEventContent,
@@ -54,6 +55,7 @@ use tokio::{sync::broadcast, time::Instant};
 use crate::{
     error::{OpError, OpResult},
     host::Host,
+    packs,
     session::{Credentials, Session, room_name},
     timeline::{self, Item, Want},
     trust,
@@ -80,6 +82,8 @@ pub fn repeatable(op: &str) -> bool {
             | "react"
             | "redact"
             | "send_file"
+            | "send_sticker"
+            | "packs"
             | "read"
             | "typing"
             | "devices"
@@ -103,6 +107,7 @@ pub fn is_send(op: &str) -> bool {
             | "unreact"
             | "redact"
             | "send_file"
+            | "send_sticker"
             | "poll"
             | "vote"
             | "end_poll"
@@ -110,20 +115,20 @@ pub fn is_send(op: &str) -> bool {
 }
 
 pub struct Args<'a> {
-    args: &'a Value,
-    policy: &'a Value,
+    pub args: &'a Value,
+    pub policy: &'a Value,
 }
 
 impl<'a> Args<'a> {
-    fn str(&self, key: &str) -> Option<&'a str> {
+    pub fn str(&self, key: &str) -> Option<&'a str> {
         self.args[key].as_str().filter(|s| !s.is_empty())
     }
 
-    fn need(&self, key: &str) -> Result<&'a str, OpError> {
+    pub fn need(&self, key: &str) -> Result<&'a str, OpError> {
         self.str(key).ok_or_else(|| OpError::invalid(format!("`{key}` is required")))
     }
 
-    fn flag(&self, key: &str) -> bool {
+    pub fn flag(&self, key: &str) -> bool {
         self.args[key].as_bool().unwrap_or(false)
     }
 
@@ -131,11 +136,11 @@ impl<'a> Args<'a> {
         self.args["limit"].as_u64().unwrap_or(default).clamp(1, MAX_LIMIT)
     }
 
-    fn list(&self, key: &str) -> Vec<&'a str> {
+    pub fn list(&self, key: &str) -> Vec<&'a str> {
         self.args[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
     }
 
-    fn event(&self, key: &str) -> Result<Option<OwnedEventId>, OpError> {
+    pub fn event(&self, key: &str) -> Result<Option<OwnedEventId>, OpError> {
         self.str(key)
             .map(|id| {
                 OwnedEventId::try_from(id).map_err(|_| {
@@ -156,16 +161,16 @@ impl<'a> Args<'a> {
         self.list(key).into_iter().map(user).collect()
     }
 
-    fn txn(&self) -> Result<OwnedTransactionId, OpError> {
+    pub fn txn(&self) -> Result<OwnedTransactionId, OpError> {
         Ok(OwnedTransactionId::from(self.need("txn_id")?))
     }
 
     /// The room an operation names, within what the policy allows.
-    fn room(&self, session: &Session) -> Result<Room, OpError> {
+    pub fn room(&self, session: &Session) -> Result<Room, OpError> {
         self.find_room(session, self.need("room")?)
     }
 
-    fn find_room(&self, session: &Session, name: &str) -> Result<Room, OpError> {
+    pub fn find_room(&self, session: &Session, name: &str) -> Result<Room, OpError> {
         let room = resolve(session, name)?;
         if !room_allowed(self.policy, room.room_id().as_str()) {
             return Err(OpError::new(
@@ -177,7 +182,7 @@ impl<'a> Args<'a> {
     }
 
     /// Joining, creating and leaving change which rooms there are.
-    fn unrestricted(&self) -> Result<(), OpError> {
+    pub fn unrestricted(&self) -> Result<(), OpError> {
         if self.policy["rooms"].is_array() {
             return Err(OpError::new("denied", "this server is limited to a fixed set of rooms"));
         }
@@ -185,7 +190,7 @@ impl<'a> Args<'a> {
     }
 
     /// A path the policy allows. `existing` paths are resolved whole, new ones by their folder.
-    fn path(&self, path: &str, existing: bool) -> Result<PathBuf, OpError> {
+    pub fn path(&self, path: &str, existing: bool) -> Result<PathBuf, OpError> {
         let path = Path::new(path);
         let fail = |e: std::io::Error| OpError::new("io", format!("{}: {e}", path.display()));
         let real = if existing {
@@ -208,7 +213,7 @@ impl<'a> Args<'a> {
     }
 }
 
-fn room_allowed(policy: &Value, room_id: &str) -> bool {
+pub fn room_allowed(policy: &Value, room_id: &str) -> bool {
     match policy["rooms"].as_array() {
         Some(rooms) => rooms.iter().any(|r| r == room_id),
         None => true,
@@ -303,6 +308,8 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
         "react" => react(s, &args).await,
         "redact" => redact(s, &args).await,
         "send_file" => send_file(s, &args).await,
+        "packs" | "send_sticker" | "pack_create" | "pack_add" | "pack_remove" | "pack_delete"
+        | "pack_enable" => packs::run(op, s, &args).await,
         "download" => download(host, s, &args).await,
         "read" => read(s, &args).await,
         "typing" => {
@@ -703,7 +710,7 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
 }
 
 /// The joined spaces each room is listed in, by room ID.
-async fn parents(s: &Session) -> HashMap<String, Vec<String>> {
+pub async fn parents(s: &Session) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for space in s.client.joined_space_rooms() {
         let children = space.get_state_events_static::<SpaceChildEventContent>().await;
@@ -824,7 +831,7 @@ async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
     Ok(with_left_out(args.policy, out, left_out))
 }
 
-async fn send_raw(
+pub async fn send_raw(
     room: &Room,
     kind: &str,
     content: Value,
@@ -1058,12 +1065,15 @@ async fn preview(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let event = fetch(&room, &args.need_event("event")?, args.policy).await?;
     let not_image = || OpError::invalid("this message has no image");
-    let source = match attachment(event)? {
-        MessageType::Image(image) => {
-            let thumbnail = image.info.and_then(|info| info.thumbnail_source);
-            thumbnail.unwrap_or(image.source)
-        }
-        _ => return Err(not_image()),
+    let source = match sticker(&event) {
+        Some((_, source)) => source,
+        None => match attachment(event)? {
+            MessageType::Image(image) => {
+                let thumbnail = image.info.and_then(|info| info.thumbnail_source);
+                thumbnail.unwrap_or(image.source)
+            }
+            _ => return Err(not_image()),
+        },
     };
     let request = MediaRequestParameters { source, format: MediaFormat::File };
     let data = s.client.media().get_media_content(&request, true).await?;
@@ -1404,6 +1414,7 @@ async fn send(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let txn = args.txn()?;
     let mut content = text_content(args, args.need("body")?)?;
+    packs::add_emoji(s, &room, args, &mut content).await?;
     let mentioned = args.users("mention")?;
     if let Some(reply) = relation(args)? {
         content = room.make_reply_event(content.into(), reply).await.map_err(related)?;
@@ -1438,6 +1449,11 @@ async fn react(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let target = args.need_event("event")?;
     let key = args.need("key")?.to_owned();
+    if args.flag("custom") {
+        let content = packs::reaction(s, &room, args, &target).await?;
+        let id = send_raw(&room, "m.reaction", content, args.txn()?).await?;
+        return Ok(json!({ "room_id": room.room_id(), "event_id": id, "target": target }));
+    }
     let content = ReactionEventContent::new(Annotation::new(target.clone(), key));
     let sent = room.send(content).with_transaction_id(args.txn()?).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": sent.response.event_id, "target": target }))
@@ -1494,6 +1510,25 @@ fn safe_name(name: &str) -> String {
     if clean.is_empty() { "file".into() } else { clean.into() }
 }
 
+/// The name and the picture of a sticker, or nothing when the event is none.
+fn sticker(event: &Value) -> Option<(String, MediaSource)> {
+    if event["type"] != "m.sticker" {
+        return None;
+    }
+    let content = &event["content"];
+    // Encrypted by some clients, although packs are not.
+    let source = if content["file"].is_object() {
+        json!({ "file": content["file"] })
+    } else {
+        json!({ "url": content["url"] })
+    };
+    let mime = content["info"]["mimetype"].as_str().unwrap_or_default();
+    let ending = mime_guess::get_mime_extensions_str(mime).and_then(|all| all.first());
+    let name = content["body"].as_str().filter(|b| !b.is_empty()).unwrap_or("sticker");
+    let name = ending.map_or(name.to_owned(), |ending| format!("{name}.{ending}"));
+    Some((name, serde_json::from_value(source).ok()?))
+}
+
 fn attachment(mut event: Value) -> Result<MessageType, OpError> {
     serde_json::from_value::<RoomMessageEventContent>(event["content"].take())
         .map(|message| message.msgtype)
@@ -1503,12 +1538,15 @@ fn attachment(mut event: Value) -> Result<MessageType, OpError> {
 async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let event = fetch(&room, &args.need_event("event")?, args.policy).await?;
-    let (name, source) = match attachment(event)? {
-        MessageType::Image(m) => (m.filename().to_owned(), m.source),
-        MessageType::File(m) => (m.filename().to_owned(), m.source),
-        MessageType::Audio(m) => (m.filename().to_owned(), m.source),
-        MessageType::Video(m) => (m.filename().to_owned(), m.source),
-        _ => return Err(OpError::invalid("this event has no file attached")),
+    let (name, source) = match sticker(&event) {
+        Some(found) => found,
+        None => match attachment(event)? {
+            MessageType::Image(m) => (m.filename().to_owned(), m.source),
+            MessageType::File(m) => (m.filename().to_owned(), m.source),
+            MessageType::Audio(m) => (m.filename().to_owned(), m.source),
+            MessageType::Video(m) => (m.filename().to_owned(), m.source),
+            _ => return Err(OpError::invalid("this event has no file attached")),
+        },
     };
     let path = match args.str("path") {
         Some(path) if Path::new(path).is_dir() => Path::new(path).join(safe_name(&name)),
@@ -1665,6 +1703,17 @@ mod tests {
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name("a\n\u{1b}b.txt"), "ab.txt");
         assert_eq!(safe_name(".."), "file");
+    }
+
+    #[test]
+    fn a_sticker_has_a_name_and_a_picture() {
+        let event = json!({ "type": "m.sticker", "content": {
+            "body": "A cat", "url": "mxc://hs/1", "info": { "mimetype": "image/png" } } });
+        let (name, source) = sticker(&event).unwrap();
+        assert_eq!(name, "A cat.png");
+        assert!(matches!(source, MediaSource::Plain(_)));
+        assert!(sticker(&json!({ "type": "m.sticker", "content": {} })).is_none());
+        assert!(sticker(&json!({ "type": "m.room.message" })).is_none());
     }
 
     #[test]

@@ -95,6 +95,26 @@ vena schema                                 # every operation as JSON Schema
 - **No double messages:** the same `--txn-id` delivers once, however often you send it.
 - **Rooms** go by ID, `#alias`, exact name, or `@user` for a direct chat. A name shared by two rooms is an error that lists both.
 
+### Stickers and custom emoji
+
+```sh
+vena packs "Team"                             # what you can send there
+vena send-sticker "Team" shipit
+vena send "Team" "done :party:" --emoji party
+vena react "Team" '$event' party --custom
+```
+
+These are image packs ([MSC2545](https://github.com/matrix-org/matrix-spec-proposals/pull/2545)): of the room, the spaces around it, your account, or enabled everywhere. To make some:
+
+```sh
+vena pack-create "Team" "Release cats"        # in a room, if you may change its settings
+vena pack-add "Release cats" shipit cat.png
+vena pack-add user wave wave.png              # in your account's own pack
+vena pack-enable "Release cats"               # offer it in all your rooms; --stop ends that
+```
+
+Images in packs are not encrypted, so the server can see them, and see which are in use. Vena writes room packs under the name the specification settled on, and reads and updates the older `im.ponies` ones of other clients. Clients that know only the older name do not see packs made here. In messages, custom emoji are shown as `:name:`, not drawn.
+
 ### MCP
 
 ```sh
@@ -105,7 +125,7 @@ claude mcp add matrix -- vena mcp
 |---|---|
 | `--read-only` | Offers only tools that change nothing |
 | `--room ROOM` | Allows only this room; repeatable |
-| `--files FOLDER` | Offers `send_file`, `download` and `set_avatar`, inside this folder only |
+| `--files FOLDER` | Offers `send_file`, `download`, `set_avatar` and `pack_add`, inside this folder only |
 | `--verified-only` | Leaves out every message whose sender is not proven, and says how many in `left_out`. That includes everything in rooms without encryption, and reactions, which Matrix never encrypts |
 
 Logging in, logging out, recovery keys, verification and the choice of who gets keys are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
@@ -130,6 +150,7 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 - **Spaces:** Shift-Tab goes through them. `/space` looks inside one: rooms you have not joined are there too, Enter joins or opens them, and spaces inside spaces open the same way.
 - **Threads and pins:** `/threads` and `/pins` list them. Esc always goes one step back.
 - **Pictures** appear in the conversation: in full resolution in Kitty and Ghostty, as colored blocks in any other terminal with true color. `v` opens one large, and in terminals with Sixel (foot, WezTerm, iTerm2, Konsole, Windows Terminal) that is in full resolution too. `--no-images` leaves them out.
+- **Stickers and custom emoji:** stickers are shown as pictures. `/sticker` lists those you can send, and Ctrl-G puts a custom emoji into your text or reaction; type to search in either.
 - **Polls:** `/poll Lunch? | Soup | Salad` asks, and digits vote.
 - **Notifications** follow your account's push rules and go to the terminal, which passes them to the desktop if it can and rings its bell if not. `--no-notify` turns them off.
 - `/help` lists the commands, among them `/verify`, `/devices`, `/profile` and `/ban`.
@@ -207,6 +228,7 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and fu
 | `src/accounts.blood`, `src/desk.blood` | Several accounts, and how the TUI holds them |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
 | `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |
+| `rust/src/packs.rs` | Stickers and custom emoji |
 | `rust/src/trust.rs` | Who wrote a message, and how sure that is |
 | `rust/src/host.rs` | Sharing one account between processes |
 

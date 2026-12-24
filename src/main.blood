@@ -118,7 +118,7 @@ Operations (`vena OPERATION --help` for the arguments):
 MCP options:
   --read-only       offer only tools that change nothing
   --room ROOM       allow only this room (repeatable)
-  --files FOLDER    offer send_file and download, inside this folder
+  --files FOLDER    offer send_file, download, set_avatar and pack_add, inside this folder
   --verified-only   leave out messages whose sender is not proven
 
 TUI options:

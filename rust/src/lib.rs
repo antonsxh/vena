@@ -6,6 +6,7 @@
 mod error;
 mod host;
 mod ops;
+mod packs;
 mod picture;
 mod session;
 mod timeline;

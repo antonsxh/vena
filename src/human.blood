@@ -156,6 +156,20 @@ pub fn describe(op: str, data: str, n: Now) -> str {
         }
         return if out.is_empty() { "This space lists no rooms.\n" } else { out }
     }
+    if op == "packs" {
+        for text in list_at(c, "packs") {
+            let pack = cursor(text)
+            out.push(one_line("${text_at(pack, "name")}  ${text_at(pack, "pack")}${if flag_at(pack, "enabled") { "  (enabled everywhere)" } else { "" }}"))
+            out.push("\n")
+            for each in list_at(pack, "images") {
+                let image = cursor(each)
+                let uses = if !flag_at(image, "sticker") { "  (emoji)" } else if !flag_at(image, "emoji") { "  (sticker)" } else { "" }
+                out.push(one_line("    ${text_at(image, "shortcode")}  ${text_at(image, "body")}$uses"))
+                out.push("\n")
+            }
+        }
+        return if out.is_empty() { "No packs here.\n" } else { out }
+    }
     if op == "members" {
         for m in list_at(c, "members") {
             let who = cursor(m)

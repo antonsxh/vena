@@ -14,6 +14,8 @@ pub enum Msg {
     Pick { event: str }
     /// An entry of the space browser.
     Take { at: u64 }
+    /// A sticker or custom emoji in the list.
+    Choose { at: u64 }
     /// The frame with the place for a Sixel picture is on screen.
     Painted
 }
@@ -85,6 +87,19 @@ pub struct RoomRow {
     pub spaces: Vec<str> = []
 }
 
+/// A sticker or custom emoji to choose. `pack` is where it is from.
+pub struct Choice { pub shortcode: str, pub text: str, pub pack: str, pub pack_name: str }
+
+/// The list to choose a sticker or a custom emoji from. It lies over the pane, so that a message
+/// that is half written stays.
+pub struct Picker {
+    pub open: bool = false
+    pub sticker: bool = false
+    pub all: Vec<Choice> = []
+    pub filter: str = ""
+    pub chosen: u64 = 0
+}
+
 /// An operation to submit. `tag` is JSON and comes back with the outcome.
 pub struct Request { pub tag: str, pub op: str, pub args: str }
 
@@ -140,6 +155,9 @@ pub struct Chat {
     pub listed: Vec<Listed> = []
     pub chosen: u64 = 0
     pub way: Vec<Space> = []
+    pub picker: Picker
+    /// The custom emoji put into the input, as shortcode and pack.
+    pub emoji: Vec<(str, str)> = []
     /// Messages as JSON, oldest first.
     pub messages: Vec<str> = []
     pub before: str = ""
@@ -157,7 +175,7 @@ pub struct Chat {
 }
 
 pub fn Chat.new(now: Now) -> Chat {
-    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), now }
+    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), picker: Picker {}, now }
     c.ask("status", "", "{}")
     c.ask("verify_list", "", "{}")
     c.list_rooms()
@@ -230,6 +248,7 @@ pub fn Chat.show(mut c: Chat, move pane: Pane) {
     c.pick = ""
     c.panel = []
     c.view = ""
+    c.picker = Picker {}
     c.messages = []
     c.before = ""
     c.scroll = 0
@@ -354,6 +373,8 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     let data = cursor(reply.data)
     if op == "preview" {
         c.receive_picture(room, data)
+    } else if op == "packs" {
+        if c.picker.open && room == c.open { c.fill_picker(data) }
     } else if op == "devices" {
         c.panel = ["Devices of ${text_at(data, "user_id")}", ""]
         for d in list_at(data, "devices") { c.panel.push(device_line(cursor(d), c.now)) }
@@ -388,7 +409,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         for m in c.messages { all.push(m.clone()) }
         c.messages = all
         c.before = text_at(data, "before")
-    } else if op == "send" || op == "send_file" {
+    } else if op == "send" || op == "send_file" || op == "send_sticker" {
         c.say("")
     } else if op == "join" || op == "leave" || op == "create" {
         c.say("")
@@ -545,6 +566,125 @@ priv fn Chat.answer_verification(mut c: Chat, yes: bool) {
     c.ask("verify_answer", "", "{\"flow\":${quote(v.flow)},\"answer\":${quote(word)}}")
 }
 
+priv fn has_picture(m: std.json.Cursor) -> bool { one_of(text_at(m, "type"), ["image", "sticker"]) }
+
+const PICKER_KEYS: str = "Type to search, Up and Down choose, Enter takes it, Esc closes"
+
+priv fn Chat.open_picker(mut c: Chat, sticker: bool, filter: str) {
+    if c.open.is_empty() {
+        c.warn("Open a room first, or see /help")
+        return
+    }
+    c.pick = ""
+    c.panel = []
+    c.view = ""
+    c.picker = Picker { open: true, sticker, filter: filter.clone() }
+    c.ask("packs", c.open.clone(), room_args(c.open, ",\"limit\":1000,\"kind\":\"${if sticker { "sticker" } else { "emoji" }}\""))
+    c.say("Loading")
+}
+
+priv fn Chat.fill_picker(mut c: Chat, data: std.json.Cursor) {
+    c.picker.all = []
+    for text in list_at(data, "packs") {
+        let pack = cursor(text)
+        for each in list_at(pack, "images") {
+            let image = cursor(each)
+            c.picker.all.push(Choice {
+                shortcode: text_at(image, "shortcode"), text: one_line(text_at(image, "body"))
+                pack: text_at(pack, "pack"), pack_name: one_line(text_at(pack, "name"))
+            })
+        }
+    }
+    c.say(if c.picker.all.is_empty() { "There are none here. vena pack-create and pack-add make some" } else { PICKER_KEYS })
+}
+
+/// What the search leaves.
+priv fn Picker.found(p: Picker) -> Vec<Choice> {
+    let wanted = lower(p.filter)
+    [x.clone() for x in p.all if lower("${x.shortcode} ${x.text} ${x.pack_name}").contains(wanted)]
+}
+
+/// Shortcodes are plain letters, so this is enough to search them.
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s
+}
+
+priv fn Chat.on_picker_key(mut c: Chat, code: u32, mods: u8) {
+    let count = c.picker.found().len()
+    if code == terminal.KEY_UP { if c.picker.chosen > 0 { c.picker.chosen -= 1 }
+    } else if code == terminal.KEY_DOWN { if c.picker.chosen + 1 < count { c.picker.chosen += 1 }
+    } else if code == terminal.KEY_ENTER { c.take_choice(c.picker.chosen)
+    } else if code == terminal.KEY_BACKSPACE {
+        let n = c.picker.filter.len()
+        if n > 0 { c.picker.filter = c.picker.filter[0..c.picker.filter.floor_char_boundary(n - 1)].clone() }
+        c.picker.chosen = 0
+    } else if code >= ' ' && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        c.picker.filter.push(std.text.from_scalar(code))
+        c.picker.chosen = 0
+    }
+}
+
+pub fn Chat.take_choice(mut c: Chat, at: u64) {
+    let found = c.picker.found()
+    if at >= found.len() { return }
+    let x = found[at].clone()
+    let sticker = c.picker.sticker
+    c.picker = Picker {}
+    c.say("")
+    let name = quote("${x.shortcode}/${x.pack}")
+    if sticker {
+        let reply = if c.draft is .Reply { event } { ",\"reply_to\":${quote(event)}" } else { "" }
+        c.ask("send_sticker", c.open.clone(), room_args(c.open, ",\"sticker\":$name$reply${c.thread_arg()}"))
+        if c.draft is .Reply { .. } { c.draft = .Message }
+        c.scroll = 0
+        c.say("Sending")
+    } else if c.draft is .React { event } {
+        c.ask("react", c.open.clone(), room_args(c.open, ",\"event\":${quote(event)},\"key\":$name,\"custom\":true"))
+        c.draft = .Message
+        c.input.clear()
+        c.say("Sending")
+    } else {
+        let _ = c.input.insert(":${x.shortcode}:")
+        c.emoji.push((x.shortcode, x.pack))
+    }
+}
+
+/// The custom emoji chosen for `body`, as an argument. Only what was chosen is one: `:text:` typed
+/// by hand stays text, as the specification advises.
+priv fn Chat.emoji_arg(c: Chat, body: str) -> str {
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..c.emoji.len() {
+        // The last choice counts, where two packs have the same name.
+        let (shortcode, pack) = c.emoji[c.emoji.len() - 1 - i].clone()
+        if seen.contains(shortcode) || !body.contains(":$shortcode:") { continue }
+        names.push(quote("$shortcode/$pack"))
+        seen.push(shortcode)
+    }
+    if names.is_empty() { "" } else { ",\"emoji\":[${std.text.join(names, ",")}]" }
+}
+
+priv fn draw_picker(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u64, space: u64) {
+    let found = c.picker.found()
+    v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
+        v_text(mut v, ui.tokens.fit("${if c.picker.sticker { "Stickers" } else { "Custom emoji" }}: ${one_line(c.picker.filter)}_", inner, .Right), th.accent)
+        let shown = space - std.num.min(space, 1)
+        let first = if shown > 0 && c.picker.chosen >= shown { c.picker.chosen + 1 - shown } else { 0 }
+        for i in first..std.num.min(found.len(), first + shown) {
+            let x = found[i]
+            v.box_keyed("choice-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if i == c.picker.chosen { th.selected } else { th.base } }) { mut v =>
+                v_text(mut v, ui.tokens.fit("  ${one_line(x.shortcode)}  ${x.text}  (${x.pack_name})", inner, .Right), th.text)
+                v.on_click(.Choose(i))
+            }
+        }
+    }
+}
+
 /// The picked message as JSON, or nothing.
 priv fn Chat.picked(c: Chat) -> Option<str> {
     for m in c.messages {
@@ -618,7 +758,7 @@ priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
         c.ask("end_poll", c.open.clone(), target)
         c.say("Working")
     } else if code == 'v' {
-        if text_at(m, "type") == "image" { c.open_view(id) } else { c.warn("This message has no picture") }
+        if has_picture(m) { c.open_view(id) } else { c.warn("This message has no picture") }
     } else if code == terminal.KEY_UP || code == 'k' { c.pick_by(false)
     } else if code == terminal.KEY_DOWN || code == 'j' { c.pick_by(true)
     } else if code == 'r' { c.compose(.Reply(id), "")
@@ -661,7 +801,8 @@ priv fn Chat.compose(mut c: Chat, move draft: Draft, text: str) {
 
 /// One step back: from a panel, a pick, a draft, some text, then the pane.
 priv fn Chat.back(mut c: Chat) {
-    if !c.view.is_empty() { c.view = ""
+    if c.picker.open { c.picker = Picker {}
+    } else if !c.view.is_empty() { c.view = ""
     } else if !c.panel.is_empty() { c.panel = []
     } else if !c.pick.is_empty() { c.pick = ""
     } else if c.draft != .Message {
@@ -683,6 +824,7 @@ Keys
   Up, Down          choose a room; Enter with nothing typed opens it
   Tab               pick a message; its keys are shown below
   Shift-Tab         next space
+  Ctrl-G            choose a custom emoji
   Ctrl-O            next account, if there are several
   PgUp, PgDn        scroll
   Esc               back
@@ -692,6 +834,7 @@ Commands
   /space [NAME]     look into a space and join its rooms
   /join ROOM   /leave   /dm @USER   /invite @USER   /topic TEXT
   /kick @USER   /ban @USER   /unban @USER
+  /sticker [SEARCH]   /emoji [SEARCH]
   /threads   /pins   /file PATH   /poll QUESTION | ANSWER | ANSWER
   /account NAME
   /profile [@USER]   /name NEW NAME   /avatar PATH
@@ -726,6 +869,9 @@ priv fn Chat.command(mut c: Chat, line: str) {
     } else if name == "/avatar" && given { c.ask("set_avatar", "", "{\"path\":${quote(rest)}}")
     } else if room.is_empty() {
         c.warn("Open a room first, or see /help")
+        return
+    } else if name == "/sticker" || name == "/emoji" {
+        c.open_picker(name == "/sticker", rest)
         return
     } else if name == "/threads" {
         c.show(.Threads)
@@ -773,6 +919,11 @@ pub fn Chat.submit_input(mut c: Chat) {
         c.command(text)
         // What was refused stays, to be corrected.
         if c.failed { return }
+        if c.picker.open {
+            // A sticker can be the answer that was being written.
+            c.input.clear()
+            return
+        }
     } else if c.pane == .Threads || c.pane == .Pins || c.pane is .Space { .. } {
         c.warn("Esc goes back to the room, where you can write")
         return
@@ -782,7 +933,8 @@ pub fn Chat.submit_input(mut c: Chat) {
     } else {
         let body = if text.starts_with("//") { text[1..text.len()].clone() } else { text }
         let reply = if target.is_empty() { "" } else { ",\"reply_to\":${quote(target)}" }
-        c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}$reply${c.thread_arg()}"))
+        c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}$reply${c.thread_arg()}${c.emoji_arg(body)}"))
+        c.emoji = []
         c.scroll = 0
         c.say("Sending")
     }
@@ -828,6 +980,10 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
     }
     if code == terminal.KEY_ESCAPE {
         c.back()
+    } else if c.picker.open {
+        c.on_picker_key(code, mods)
+    } else if tui.matches_chord(tui.chord('g', terminal.MOD_CTRL), ev) {
+        c.open_picker(false, "")
     } else if code == terminal.KEY_TAB {
         if (mods & terminal.MOD_SHIFT) != 0 { c.next_space()
         } else if c.pick.is_empty() {
@@ -1027,7 +1183,8 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         }
         c.pane_size = Size { w: inner, h: space }
         c.pane_at = Size { w: left + 1, h: 1 }
-        if !c.view.is_empty() { draw_view(c, mut v, th, space)
+        if c.picker.open { draw_picker(c, mut v, th, inner, space)
+        } else if !c.view.is_empty() { draw_view(c, mut v, th, space)
         } else if !c.panel.is_empty() {
             for i in 0..std.num.min(c.panel.len(), space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
             v.spacer(.Fixed(1), .Fill)
@@ -1037,7 +1194,7 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
             .Message => "",
             .Reply { .. } => "Reply (Esc cancels)",
             .Edit { .. } => "New text (Esc cancels)",
-            .React { .. } => "An emoji to react with (Esc cancels)",
+            .React { .. } => "An emoji to react with, or Ctrl-G for custom ones (Esc cancels)",
         }
         let hint = if !drafting.is_empty() { drafting } else if c.pane is .Thread { .. } { "Message to this thread, Esc leaves it" } else { "Message, or /help" }
         c.input.sync_scroll(width - std.num.min(width, 4), 1)
@@ -1114,7 +1271,7 @@ priv fn Chat.load_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, in
     for text in c.messages {
         let m = cursor(text)
         let id = text_at(m, "event_id")
-        if text_at(m, "type") != "image" || c.pictures.contains(id) { continue }
+        if !has_picture(m) || c.pictures.contains(id) { continue }
         let seen = false
         for i in first..last { if all[i].event == id { seen = true } }
         if !seen { continue }
@@ -1325,6 +1482,7 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
                     .Bridge(json) => d.on_event_json(json),
                     .Open(at) => d.chats[d.at].open_room(at),
                     .Painted => d.chats[d.at].on_painted(),
+                    .Choose(at) => d.chats[d.at].take_choice(at),
                     .Take(at) => d.chats[d.at].take_listed(at),
                     .Pick(event) => d.chats[d.at].pick_message(event),
                 }

@@ -125,6 +125,59 @@ pub enum Item {
     },
 }
 
+/// What a reaction shows. A custom emoji is an address, which says nothing to a reader; its
+/// shortcode always keeps its colons, so that it cannot pass for a common emoji.
+fn reaction_key(content: &Value) -> Option<String> {
+    let key = text(content, "/m.relates_to/key")?;
+    if !key.starts_with("mxc://") {
+        return Some(key.into());
+    }
+    let named =
+        text(content, "/shortcode").or_else(|| text(content, "/com.beeper.reaction.shortcode"));
+    let name: String = named.unwrap_or_default().trim_matches(':').chars().take(100).collect();
+    Some(format!(":{}:", if name.is_empty() { "custom emoji" } else { &name }))
+}
+
+/// The value of an attribute in an HTML tag, with the few entities that occur in names.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(at) = rest.find(name) {
+        let (before, after) = (&rest[..at], &rest[at + name.len()..]);
+        rest = after;
+        let quoted = after.trim_start().strip_prefix('=').map(str::trim_start);
+        if !before.ends_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(quoted) = quoted else { continue };
+        let Some(quote) = quoted.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let value = quoted[1..].split(quote).next()?;
+        let value = value.replace("&quot;", "\"").replace("&#39;", "'");
+        return Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+    }
+    None
+}
+
+/// The custom emoji of a message, by shortcode and address. Pictures in the text that are none, or
+/// that lead somewhere else than to a homeserver, are left out.
+fn custom_emoji(content: &Value) -> Vec<(String, String)> {
+    let html = text(content, "/formatted_body").unwrap_or_default();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in html.split("<img").skip(1).take(200) {
+        let tag = part.split('>').next().unwrap_or_default();
+        let marked = tag.contains("data-mx-emoticon") || tag.contains("data-mx-emote");
+        let url = attribute(tag, "src").filter(|url| marked && url.starts_with("mxc://"));
+        let Some(url) = url else { continue };
+        let name = attribute(tag, "title").or_else(|| attribute(tag, "alt")).unwrap_or_default();
+        let name: String = name.trim_matches(':').chars().take(100).collect();
+        if !name.is_empty() && !out.iter().any(|(_, known)| *known == url) && out.len() < 50 {
+            out.push((name, url));
+        }
+    }
+    out
+}
+
 /// Why the sender of an event is in doubt, where that is worth telling.
 fn mark(event: &Value, key: &str) -> Option<Value> {
     text(event, &format!("/{key}")).filter(|code| *code != OPEN_ROOM).map(trust::describe)
@@ -183,7 +236,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         return Some(Item::Reaction {
             target: target?.into(),
             sender: sender.into(),
-            key: text(content, "/m.relates_to/key")?.into(),
+            key: reaction_key(content)?,
             event_id: event_id.into(),
         });
     }
@@ -222,7 +275,17 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     let reply_to = text(content, "/m.relates_to/m.in_reply_to/event_id");
     let body = if reply_to.is_some() { strip_reply_fallback(body) } else { body };
     out.insert("type".into(), json!(label));
-    out.insert("body".into(), json!(body));
+    let emoji = custom_emoji(content);
+    // Some clients put the address of the picture where the text for others belongs.
+    let shown = emoji
+        .iter()
+        .fold(body.to_owned(), |body, (name, url)| body.replace(url, &format!(":{name}:")));
+    out.insert("body".into(), json!(shown));
+    if !emoji.is_empty() {
+        let list: Vec<Value> =
+            emoji.iter().map(|(name, url)| json!({ "shortcode": name, "url": url })).collect();
+        out.insert("emoji".into(), json!(list));
+    }
     if let Some(doubt) = mark(event, MARK) {
         out.insert("unverified".into(), doubt);
     }
@@ -454,6 +517,25 @@ mod tests {
             reaction("$4", "@c:hs", "$1", "👍"),
         ];
         assert_eq!(fold(&events, ME)[0]["reactions"], json!({"👍": 2}));
+    }
+
+    #[test]
+    fn custom_emoji_read_as_their_shortcode() {
+        let mut custom = reaction("$2", "@b:hs", "$1", "mxc://hs/1");
+        custom["content"]["shortcode"] = json!(":blob:");
+        // Someone calls a picture a thumb up.
+        let mut false_friend = reaction("$3", "@b:hs", "$1", "mxc://hs/2");
+        false_friend["content"]["com.beeper.reaction.shortcode"] = json!("👍");
+        let nameless = reaction("$4", "@b:hs", "$1", "mxc://hs/3");
+        let mut said = message("$1", "@a:hs", "hi mxc://hs/1");
+        said["content"]["formatted_body"] = json!(
+            "hi <img data-mx-emoticon alt=\"a &quot;blob&quot;\" src='mxc://hs/1' title=\":blob:\" />\
+             <img src=\"mxc://hs/9\" title=\"no emoji\"><img data-mx-emoticon src=\"https://evil/\" title=\"x\">"
+        );
+        let got = &fold(&[said, custom, false_friend, nameless], ME)[0];
+        assert_eq!(got["body"], "hi :blob:");
+        assert_eq!(got["emoji"], json!([{"shortcode": "blob", "url": "mxc://hs/1"}]));
+        assert_eq!(got["reactions"], json!({":blob:": 1, ":👍:": 1, ":custom emoji:": 1}));
     }
 
     #[test]

@@ -46,7 +46,7 @@ test "bad arguments come back as a result the model can read" {
 test "logging in and files are not offered unasked" {
     let everyone: Vec<Offer> = [anyone()]
     let offered = tools(everyone)
-    for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "key_sharing", "trust", "send_file", "download", "set_avatar"] {
+    for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "key_sharing", "trust", "send_file", "download", "set_avatar", "pack_add"] {
         assert !offered.contains("{\"name\":\"$hidden\"")
         assert answer(anyone(), call_line(hidden, "{}")).contains("no tool")
     }
@@ -73,6 +73,7 @@ test "a room limit travels with every call and removes the ways around it" {
     assert o.policy.json() == "{\"rooms\":[\"!a:hs\"]}"
     assert answer(o, call_line("set_profile", "{\"name\":\"x\"}")).contains("no tool")
     assert answer(o, call_line("join", "{\"room\":\"#b:hs\"}")).contains("no tool")
+    assert answer(o, call_line("pack_enable", "{\"pack\":\"!b:hs/x\"}")).contains("no tool")
 }
 
 priv fn two_accounts() -> Vec<Offer> {

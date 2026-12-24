@@ -46,6 +46,10 @@ priv fn event_arg() -> Param {
     arg("event", "Event ID of the message, starting with $")
 }
 
+priv fn pack_arg() -> Param {
+    arg("pack", "The pack: its ID from `packs`, its exact name, or `user` for the one of your account")
+}
+
 priv fn format_opt() -> Param {
     Param { name: "format", kind: .Text, help: "How the body is written; markdown by default", choices: ["markdown", "plain"] }
 }
@@ -152,6 +156,7 @@ pub fn ops() -> Vec<Op> {
                 opt("reply_to", .Text, "Event ID to reply to"),
                 opt("thread", .Text, "Event ID of the thread's first message, to answer in that thread"),
                 opt("mention", .List, "User ID to notify"),
+                opt("emoji", .List, "Shortcode of a custom emoji that the text contains as :shortcode:, from `packs`"),
                 opt("notice", .Flag, "Mark it as an automated message, which other bots ignore"),
                 opt("txn_id", .Text, "Your own unique ID for this message: sending twice with the same one delivers once"),
             ]
@@ -166,7 +171,7 @@ pub fn ops() -> Vec<Op> {
             name: "react"
             help: "React to a message with an emoji."
             effect: .Write
-            params: [room_arg(), event_arg(), arg("key", "The emoji")]
+            params: [room_arg(), event_arg(), arg("key", "The emoji"), opt("custom", .Flag, "The emoji is the shortcode of a custom one, from `packs`")]
         },
         Op {
             name: "unreact"
@@ -261,6 +266,72 @@ pub fn ops() -> Vec<Op> {
                 opt("thread", .Text, "Event ID of the thread's first message"),
                 opt("mention", .List, "User ID to notify"),
             ]
+        },
+        Op {
+            name: "packs"
+            help: "List the stickers and custom emoji you can send: those of your account, of packs you enabled everywhere and, with `room`, of that room and the spaces around it."
+            effect: .Read
+            params: [
+                Param { name: "room", kind: .Text, help: "The room to send to: ID, #alias, exact name or @user", positional: true },
+                opt("filter", .Text, "Text to find in the shortcode or description"),
+                Param { name: "kind", kind: .Text, help: "Only images for this", choices: ["sticker", "emoji"] },
+                opt("limit", .Number, "Most images to return (1-1000, default 200)"),
+            ]
+        },
+        Op {
+            name: "send_sticker"
+            help: "Send a sticker from a pack."
+            effect: .Write
+            params: [
+                room_arg(),
+                arg("sticker", "Its shortcode from `packs`, or shortcode/pack where two packs have the same one"),
+                opt("reply_to", .Text, "Event ID to reply to"),
+                opt("thread", .Text, "Event ID of the thread's first message"),
+                opt("txn_id", .Text, "Your own unique ID for this message: sending twice with the same one delivers once"),
+            ]
+        },
+        Op {
+            name: "pack_create"
+            help: "Create an image pack in a room. Your account has one of its own, called `user`, which needs no creating."
+            effect: .Write
+            params: [
+                room_arg(),
+                arg("name", "What the pack is called"),
+                Param { name: "kind", kind: .Text, help: "What its images are for; both by default", choices: ["sticker", "emoji", "both"] },
+                opt("attribution", .Text, "Who made the images"),
+            ]
+        },
+        Op {
+            name: "pack_add"
+            help: "Upload an image and put it into a pack. Images in packs are not encrypted."
+            effect: .Write
+            params: [
+                pack_arg(),
+                arg("shortcode", "Its name: letters, digits, - and _"),
+                arg("path", "The image, a PNG, JPEG, GIF or WebP of at most 10 MiB"),
+                opt("body", .Text, "A description, for those who do not see it"),
+            ]
+        },
+        Op {
+            name: "pack_remove"
+            help: "Take an image out of a pack."
+            effect: .Destroy
+            idempotent: true
+            params: [pack_arg(), arg("shortcode", "The image")]
+        },
+        Op {
+            name: "pack_delete"
+            help: "Delete a pack with everything in it."
+            effect: .Destroy
+            idempotent: true
+            params: [pack_arg()]
+        },
+        Op {
+            name: "pack_enable"
+            help: "Offer a pack of one room in all your rooms."
+            effect: .Write
+            idempotent: true
+            params: [pack_arg(), opt("stop", .Flag, "Stop doing so")]
         },
         Op {
             name: "download"

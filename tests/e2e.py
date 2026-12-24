@@ -353,6 +353,103 @@ def test_sso(a, b, room):
     grace.ok("logout")
 
 
+def packs_of(account, room, *wanted):
+    """The packs to choose from in a room, once those in `wanted` have arrived with the sync."""
+    end = time.time() + 15
+    while True:
+        found = {p["pack"]: p for p in account.ok("packs", room)["packs"]}
+        if all(pack in found for pack in wanted) or time.time() > end:
+            return found
+        time.sleep(0.3)
+
+
+def test_packs(a, b, room):
+    """Stickers and custom emoji, from making a pack to choosing from it in the terminal."""
+    (WORK / "red.png").write_bytes(png(64, 32))
+    (WORK / "blue.png").write_bytes(png(16, 16, (0, 0, 255)))
+    pack = a.ok("pack-create", room, "Cats")["pack"]
+    assert pack == f"{room}/cats"
+    b.fails("forbidden", 5, "pack-create", room, "Dogs")
+    a.fails("invalid_args", 2, "pack-create", room, "cats")
+    a.fails("invalid_args", 2, "pack-add", pack, "two words", str(WORK / "red.png"))
+    a.fails("invalid_args", 2, "pack-add", pack, "text", __file__)
+    url = a.ok("pack-add", pack, "blob", str(WORK / "red.png"), "--body", "a blob")["url"]
+    a.fails("invalid_args", 2, "pack-add", pack, "blob", str(WORK / "red.png"))
+    end = time.time() + 15
+    while not packs_of(b, room, pack).get(pack, {}).get("images"):
+        assert time.time() < end, "the image never arrived"
+    assert [(i["shortcode"], i["body"]) for i in packs_of(b, room, pack)[pack]["images"]] == [("blob", "a blob")]
+
+    event = b.ok("send-sticker", room, "blob")["event_id"]
+    got = a.ok("messages", room)["messages"][-1]
+    assert (got["type"], got["body"], got["media"]["mime"], got["media"]["width"]) == ("sticker", "a blob", "image/png", 64), got
+    saved = Path(a.ok("download", room, event)["path"])
+    assert saved.suffix == ".png" and saved.read_bytes() == (WORK / "red.png").read_bytes()
+    b.fails("not_found", 4, "send-sticker", room, "nothing")
+
+    said = b.ok("send", room, "**hi** :blob:", "--emoji", "blob")["event_id"]
+    got = a.ok("event", room, said)
+    assert (got["message"]["body"], got["message"]["emoji"]) == ("**hi** :blob:", [{"shortcode": "blob", "url": url}])
+    assert f'<img data-mx-emoticon src="{url}"' in got["raw"]["content"]["formatted_body"]
+    b.fails("invalid_args", 2, "send", room, "without it", "--emoji", "blob")
+    a.ok("react", room, said, "blob", "--custom")
+    assert b.ok("messages", room)["messages"][-1]["reactions"] == {":blob:": 1}
+    assert a.ok("unreact", room, said, "--key", ":blob:")["removed"] == [":blob:"]
+
+    # Enabled everywhere, and the account's own.
+    other = b.ok("create", "--name", "other")["room_id"]
+    assert pack not in packs_of(b, other)
+    assert b.ok("pack-enable", pack)["changed"] and not b.ok("pack-enable", pack)["changed"]
+    assert packs_of(b, other, pack)[pack]["source"] == "enabled"
+    b.ok("send-sticker", other, "blob")
+    b.ok("pack-enable", pack, "--stop")
+    assert pack not in packs_of(b, other)
+    b.ok("pack-add", "user", "blob", str(WORK / "blue.png"))
+    b.fails("ambiguous", 2, "send-sticker", room, "blob")
+    b.ok("send-sticker", room, "blob/user")
+    b.ok("pack-remove", "user", "blob")
+
+    # A pack under the older name, as other clients make them, stays there.
+    old = f"rooms/{urllib.parse.quote(room)}/state/im.ponies.room_emotes/old"
+    a.api("PUT", old, {"pack": {"display_name": "Old"}, "images": {"x": {"url": url}}})
+    packs_of(a, room, f"{room}/old")
+    a.ok("pack-add", "Old", "y", str(WORK / "blue.png"))
+    assert set(a.api("GET", old)["images"]) == {"x", "y"}
+    a.ok("pack-delete", "Old")
+    assert a.api("GET", old) == {}
+
+    # An agent with one room does not reach the pack that goes everywhere.
+    share = WORK / "pictures"
+    share.mkdir()
+    (share / "red.png").write_bytes(png(8, 8))
+    m = Mcp(b, "--room", room, "--files", str(share))
+    assert m.data(m.tool("pack_add", pack="user", shortcode="z", path=str(share / "red.png")))[1]["error"]["code"] == "denied"
+    assert m.data(m.tool("pack_add", pack=pack, shortcode="z", path=str(WORK / "red.png")))[1]["error"]["code"] == "denied"
+    m.close()
+
+    s = Screen(b)
+    s.until("Up and Down")
+    end = time.time() + 20
+    while "▀".encode() not in s.seen and time.time() < end:
+        s.type("\r")
+        try:
+            s.until("▀", timeout=2)
+        except AssertionError:
+            pass
+    s.until("▀", timeout=1)
+    s.type("/sticker blob\r")
+    s.until("(Cats)")
+    s.type("\r")
+    end = time.time() + 15
+    while a.ok("messages", room)["messages"][-1]["media"]["filename"] != "a blob" or a.ok("messages", room)["messages"][-1]["sender"] != b.user:
+        assert time.time() < end, "the sticker never arrived"
+    assert s.quit() == 0
+    a.ok("pack-remove", pack, "blob")
+    a.fails("not_found", 4, "pack-remove", pack, "blob")
+    a.ok("pack-delete", pack)
+    a.fails("not_found", 4, "pack-delete", pack)
+
+
 def test_identity_change(a, b, room):
     """Someone who lost everything starts over, and the others are told that it may be somebody else."""
     a.ok("send", room, "before")

@@ -51,6 +51,7 @@ groups=(
     "unverified_senders"
     "identity_change"
     "accounts sso"
+    "packs"
 )
 # A test in no group would never run, and nobody would notice.
 missing=$(comm -23 <(grep -oP '^def test_\K\w+' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))

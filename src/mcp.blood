@@ -17,9 +17,9 @@ pub struct Offer {
 pub fn Offer.has(o: Offer, op: Op) -> bool {
     if !op.tool || (o.read_only && op.effect != .Read) { return false }
     // Files leave and enter the computer only where the person running the server said so.
-    if one_of(op.name, ["send_file", "download", "set_avatar"]) && o.policy.root.is_empty() { return false }
+    if one_of(op.name, ["send_file", "download", "set_avatar", "pack_add"]) && o.policy.root.is_empty() { return false }
     // Limited to some rooms, an agent changes neither which rooms there are nor who you are to others.
-    let everywhere = one_of(op.name, ["create", "join", "leave", "set_profile", "set_avatar"])
+    let everywhere = one_of(op.name, ["create", "join", "leave", "set_profile", "set_avatar", "pack_enable"])
     !everywhere || o.policy.rooms.is_empty()
 }
 
