@@ -197,7 +197,7 @@ pub fn listening(sections: Vec<Section>) -> Listening fails { Usage } {
     out
 }
 
-pub fn serve(accounts: Vec<Account>, sections: Vec<Section>, signals: std.sys.SignalWatcher, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { Usage } {
+pub fn serve(accounts: Vec<Account>, sections: Vec<Section>, signals: std.sys.SignalWatcher, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Usage } {
     let l = listening(sections)?
     let offers = options("serve", accounts, l.rest)?
     let several = offers.len() > 1
@@ -215,12 +215,15 @@ pub fn serve(accounts: Vec<Account>, sections: Vec<Section>, signals: std.sys.Si
     if !flag_at(about, "local") {
         std.sys.Stdio.eprintln("vena: others on the network can reach this. It is not encrypted: put a proxy with HTTPS in front of it")
     }
-    let open = true
-    while open {
-        let event = next_event(200)
-        if !event.is_empty() { step(offers, event, several) }
-        // The loop looks up at least every 200 ms, which is soon enough to stop.
-        open = (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .None
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let answering = fork { answer_until(done, offers, several) }
+        // Ends with a signal, or when none can be heard any more: rather stopped than deaf.
+        let heard = false
+        while !heard { heard = (std.sys.Signals.wait(signals, .None) catch { std.sys.IoError { .. } => break }) is .Some(_) }
+        done.store(true, .Release)
+        Bridge.wake()
+        std.tasks.Task.join_ok(move answering)
     }
     // Everything under way is finished and answered; what comes now is turned away by the bridge.
     Bridge.close()
@@ -233,6 +236,13 @@ pub fn serve(accounts: Vec<Account>, sections: Vec<Section>, signals: std.sys.Si
     }
     Bridge.hang_up()
     0
+}
+
+priv fn answer_until(done: std.sync.Atomic<bool>, offers: Vec<Offer>, several: bool) needs { Bridge } {
+    while !done.load(.Acquire) {
+        let event = next_event(LONG_WAIT)
+        if !event.is_empty() { step(offers, event, several) }
+    }
 }
 
 priv fn step(offers: Vec<Offer>, event: str, several: bool) needs { Bridge } {
