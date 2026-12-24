@@ -28,6 +28,8 @@ One program, four ways in:
   <img src="assets/tui.svg" alt="The vena TUI: rooms on the left, an encrypted conversation on the right" width="860">
 </p>
 
+This page describes the current state of `main`. Release 0.1.0 does not have `vena serve`, several accounts, stickers, German and the rules for unverified devices yet.
+
 An agent that reports, asks and waits for the answer fits in two lines:
 
 ```sh
@@ -83,7 +85,7 @@ vena recover                  # asks for your recovery key: unlocks old encrypte
 vena tui
 ```
 
-On a new account without a recovery key, `create-recovery` makes one and prints it once. Keep it: without it, a new device can neither read old encrypted messages nor send new ones ([why](#who-can-read-and-who-wrote-it)).
+On a new account without a recovery key, `create-recovery` makes one and prints it once. Keep it: without it, a new device can neither read old encrypted messages nor send new ones ([why](docs/trust.md)).
 
 Other ways in, for servers that keep passwords to themselves:
 
@@ -113,25 +115,9 @@ vena schema                                 # every operation as JSON Schema
 - **No double messages:** the same `--txn-id` delivers once, however often you send it.
 - **Rooms** go by ID, `#alias`, exact name, or `@user` for a direct chat. A name shared by two rooms is an error that lists both.
 
-### Stickers and custom emoji
+### Stickers, polls and more
 
-```sh
-vena packs "Team"                             # what you can send there
-vena send-sticker "Team" shipit
-vena send "Team" "done :party:" --emoji party
-vena react "Team" '$event' party --custom
-```
-
-These are image packs ([MSC2545](https://github.com/matrix-org/matrix-spec-proposals/pull/2545)): of the room, the spaces around it, your account, or enabled everywhere. To make some:
-
-```sh
-vena pack-create "Team" "Release cats"        # in a room, if you may change its settings
-vena pack-add "Release cats" shipit cat.png
-vena pack-add user wave wave.png              # in your account's own pack
-vena pack-enable "Release cats"               # offer it in all your rooms; --stop ends that
-```
-
-Images in packs are not encrypted, so the server can see them, and see which are in use. Vena writes room packs under the name the specification settled on, and reads and updates the older `im.ponies` ones of other clients. Clients that know only the older name do not see packs made here. In messages, custom emoji are shown as `:name:`, not drawn.
+`vena packs "Team"` lists stickers and custom emoji you can send, and [docs/packs.md](docs/packs.md) says how to send and make them. `vena help` lists every operation, from polls and pins to spaces and moderation.
 
 ### MCP
 
@@ -161,20 +147,7 @@ curl http://127.0.0.1:8420/v1/send \
   -d '{"room": "Alerts", "body": "**Disk full** on db1"}'
 ```
 
-| | |
-|---|---|
-| `POST /v1/OPERATION` | Any operation that MCP offers, with the same arguments as JSON. The answer is the operation's data, or `{"error": {"code", "message", ...}}` with a fitting status |
-| `GET /v1/events` | Live events as Server-Sent Events, for all rooms allowed or one: `?room=!id:server`. With several accounts, `?account=NAME` picks one |
-| `GET /v1/openapi.json` | All of it as OpenAPI 3.1, for generating clients |
-| `POST /mcp` | MCP over HTTP (Streamable HTTP), for agents on the same terms as `vena mcp` |
-
-- **Limits** are those of `vena mcp`: `--read-only`, `--room`, `--files`, `--verified-only`, each for the account it follows. Logging in, recovery keys and verification are never offered.
-- **The token** is made the first time and kept in `serve.token` in the account's folder, readable only by you, or comes from `VENA_SERVE_TOKEN` (16 characters or more). Every request needs it, also from this computer. Whoever has it can do everything the limits leave open: read the allowed rooms and write in your name. Delete the file and restart to change it.
-- **Only this computer** can connect, unless `--listen 0.0.0.0:8420` says otherwise. Requests for another host name are refused, so name the ones you use: `--host vena` for a container called `vena`, `--host matrix.example.org` behind a proxy.
-- **There is no HTTPS** in Vena. For access from outside, put a proxy such as Caddy or nginx in front of it; without one, the token and your messages cross the network readable.
-- Bodies may have 1 MiB, and 128 event streams and `wait` calls can be open at once. A stream that falls 1024 events behind is closed; connect again and read `messages`.
-
-Of the MCP transport, sessions, streams started by the server and batches are left out: Vena answers each message with one JSON document, which the specification allows. It is tested with requests written for the purpose, not with every client.
+Every request needs the token, also from this computer, and only this computer can connect unless you say otherwise. The limits are those of `vena mcp`. There are live events, an OpenAPI description and MCP over HTTP as well: see [docs/http.md](docs/http.md), and read there before you let others on the network in.
 
 ## In the terminal
 
@@ -202,44 +175,12 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 - **German** is spoken where the locale is German; `--lang en` or `--lang de` decides otherwise. Details of an error and names that Vena makes up for rooms without one stay English, and so does everything outside the TUI.
 - `/help` lists the commands, among them `/verify`, `/devices`, `/profile` and `/ban`.
 
-## Verifying devices
-
-```sh
-vena devices            # yours, and which of them are verified
-vena verify             # compare emoji with your other device
-vena verify @friend:example.org
-vena verify --wait      # the other side starts
-vena verify --qr        # show a QR code for the other device to scan
-vena verify --scan      # read the other device's QR code from a screenshot
-vena sign-out --device ABCDEFGHIJ
-```
-
-It works in the TUI as well, with `/verify`. Agents cannot do it: whoever says the emoji match vouches for it.
-
 ## Who can read, and who wrote it
 
-Vena shares message keys only with devices that their owner has verified (cross-signing, [MSC4153](https://github.com/matrix-org/matrix-spec-proposals/pull/4153)). So a fresh login has to be verified before it can send encrypted messages; until then sending fails with `device_not_verified`:
+- **Vena shares message keys only with verified devices.** A fresh login therefore has to be verified before it can send encrypted messages: `vena recover` with the recovery key, or `vena verify` to compare emoji with another device of yours. The first device of an account is verified from the start.
+- **Messages from doubtful senders are marked**, with a warning in the TUI and an `unverified` field in JSON. `vena mcp --verified-only` leaves them out altogether.
 
-- `vena recover` with the recovery key, or `vena verify` with another device of yours.
-- The very first device of an account is verified from the start.
-- With neither key nor device, `vena create-recovery --reset` starts a new identity. Others see that yours changed, and old encrypted messages stay locked.
-- `vena key-sharing all` sends regardless and shares keys with every device, also ones nobody vouches for. `vena key-sharing signed` goes back.
-
-A message in an encrypted room that cannot be traced to a verified device of its sender is shown, but marked: in the TUI and in `--human` output with a warning before the text, in JSON with
-
-```json
-"unverified": { "code": "unsigned_device", "warning": "Sent from a device that its owner has not verified. Someone else may be writing." }
-```
-
-| `code` | |
-|---|---|
-| `unsigned_device`, `unknown_device` | The device is not verified by its owner, or not known (any more) |
-| `identity_changed` | The sender has another encryption identity than before. After checking with them, `vena trust @user:server` accepts it |
-| `not_encrypted` | It came without encryption, so the server could have written it |
-| `wrong_sender` | The device belongs to somebody else |
-| `unproven` | Its key came from the key backup or was passed on. Usual for old messages after `recover`, and only a small mark in the TUI |
-
-An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven` on each of them: false for whatever would be marked, for reactions, and for everything in rooms without encryption.
+[docs/trust.md](docs/trust.md) has the ways to verify, what each mark means, and how to turn the first rule off.
 
 ## Several accounts
 
@@ -250,15 +191,7 @@ vena accounts                                # which there are
 vena tui --account default --account work    # both in one window; Ctrl-O changes between them
 ```
 
-`default` is the main account, the one you use without `--account`. `NAME=FOLDER` names one that is kept elsewhere, such as in a folder you used with `--home`.
-
-`vena mcp` and `vena serve` can serve several, too. Every tool then needs an `account`, every answer names the one it is from, and limits hold for the account they follow:
-
-```sh
-claude mcp add matrix -- vena mcp --account default --read-only --account work --room "#builds:work.example"
-```
-
-An option before the first of several accounts is refused, because it could be meant for any. An account without options has no limits, so check the summary that the server writes to standard error when it starts.
+`vena mcp` and `vena serve` can serve several, each with limits of its own: see [docs/accounts.md](docs/accounts.md).
 
 ## Several processes
 

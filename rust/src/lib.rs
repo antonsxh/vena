@@ -296,14 +296,32 @@ pub extern "C" fn vena_hang_up() {
 }
 
 /// Waits up to `timeout_ms` for a live event: its length, 0 for none, -1 when there are no more.
+/// `vena_wake` ends the wait early.
 #[unsafe(no_mangle)]
 pub extern "C" fn vena_next(timeout_ms: u64) -> i64 {
     let Some(bridge) = BRIDGE.get() else { return -1 };
     let events = bridge.events.lock().unwrap_or_else(|e| e.into_inner());
-    match events.recv_timeout(Duration::from_millis(timeout_ms)) {
-        Ok(event) => put(&event),
-        Err(RecvTimeoutError::Timeout) => 0,
-        Err(RecvTimeoutError::Disconnected) => -1,
+    next(&events, timeout_ms)
+}
+
+fn next(events: &Receiver<Value>, timeout_ms: u64) -> i64 {
+    loop {
+        return match events.recv_timeout(Duration::from_millis(timeout_ms)) {
+            // Whoever does not wait takes what is there, and a wake must not hide what is behind it.
+            Ok(Value::Null) if timeout_ms == 0 => continue,
+            Ok(Value::Null) => 0,
+            Ok(event) => put(&event),
+            Err(RecvTimeoutError::Timeout) => 0,
+            Err(RecvTimeoutError::Disconnected) => -1,
+        };
+    }
+}
+
+/// Makes the `vena_next` that waits, or else the next one that would, return 0 at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn vena_wake() {
+    if let Some(bridge) = BRIDGE.get() {
+        let _ = bridge.sender.send(Value::Null);
     }
 }
 
@@ -366,6 +384,17 @@ mod tests {
         assert!(open(&[("a", "a"), ("a", "b")]).is_err());
         assert!(open(&[]).is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_wake_ends_a_wait_and_hides_nothing() {
+        let (sender, events) = channel();
+        sender.send(Value::Null).unwrap();
+        assert_eq!(next(&events, 60_000), 0);
+        sender.send(Value::Null).unwrap();
+        sender.send(json!({ "type": "reply" })).unwrap();
+        assert_eq!(next(&events, 0), r#"{"type":"reply"}"#.len() as i64);
+        assert_eq!(next(&events, 0), 0);
     }
 
     #[test]

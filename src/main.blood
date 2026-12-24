@@ -314,7 +314,7 @@ priv fn listen(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usa
 
 /// Listens for signals from the start: threads that are there earlier would not leave them to us.
 /// In a container nothing else would end the process.
-priv fn serve_until_told(accounts: Vec<Account>, sections: Vec<Section>, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { Usage } {
+priv fn serve_until_told(accounts: Vec<Account>, sections: Vec<Section>, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Usage } {
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
         std.sys.IoError { .. } => fail Usage { message: "this system does not let vena listen for signals" },
     }

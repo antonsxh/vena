@@ -220,7 +220,7 @@ priv fn write_outcomes(done: std.sync.Atomic<bool>, out: std.sync.Mutex<u8>, sev
     loop {
         // Asked before looking, so that a last outcome cannot slip in between.
         let last = done.load(.Acquire)
-        let event = next_event(if last { 0 } else { 200 })
+        let event = next_event(if last { 0 } else { LONG_WAIT })
         if event.is_empty() {
             if last { break }
             continue
@@ -269,6 +269,7 @@ pub fn serve_mcp(accounts: Vec<Account>, sections: Vec<Section>) -> u8 needs { B
         }
         Bridge.close()
         done.store(true, .Release)
+        Bridge.wake()
         std.tasks.Task.join_ok(move writer)
     }
     let _ = std.sync.Mutex.into_inner(move out)

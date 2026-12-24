@@ -31,11 +31,30 @@ qrcode = { version = "0.15", default-features = false }
 rqrr = { version = "0.11", default-features = false }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
-# The SDK is optimised once and stays built. This crate only hands JSON around, and optimising the
-# SDK's futures again inside it took minutes a build; LTO would redo all of it.
+# The SDK is compiled once and stays built, so it may take its time: for size, in one piece for each
+# crate. That makes the program 40% smaller, which is most of the memory it takes, and not slower:
+# the time goes into encryption, SQLite and JSON, which stay optimised for speed. LTO took twice as
+# long at every change and gained nothing on top.
 [profile.release]
 strip = "debuginfo"
+codegen-units = 1
 
-[profile.release.package.vena-ffi]
-opt-level = 1
-codegen-units = 64
+[profile.release.package]
+axum = { opt-level = "s" }
+h2 = { opt-level = "s" }
+hyper = { opt-level = "s" }
+hyper-util = { opt-level = "s" }
+matrix-sdk = { opt-level = "s" }
+matrix-sdk-base = { opt-level = "s" }
+matrix-sdk-common = { opt-level = "s" }
+matrix-sdk-crypto = { opt-level = "s" }
+matrix-sdk-sqlite = { opt-level = "s" }
+oauth2 = { opt-level = "s" }
+reqwest = { opt-level = "s" }
+ruma = { opt-level = "s" }
+ruma-client-api = { opt-level = "s" }
+ruma-common = { opt-level = "s" }
+ruma-events = { opt-level = "s" }
+rustls = { opt-level = "s" }
+# This crate only hands JSON around. Optimising the SDK's futures again inside it took minutes a build.
+vena-ffi = { opt-level = 1, codegen-units = 64 }

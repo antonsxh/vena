@@ -1482,7 +1482,7 @@ pub fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdi
 /// Hands everything the bridge has to say to the interface, and wakes it.
 priv fn pump(done: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Bridge, terminal.TermWakeSys } {
     while !done.load(.Acquire) {
-        let json = next_event(200)
+        let json = next_event(LONG_WAIT)
         if json.is_empty() { continue }
         if inbox.send(.Bridge(move json)) is .Err(_) { break }
         let _ = waker.wake()
@@ -1561,6 +1561,7 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
             },
         )
         done.store(true, .Release)
+        Bridge.wake()
         std.sync.Channel.close(inbox)
         std.tasks.Task.join_ok(move pumping)
     }

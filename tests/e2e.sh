@@ -44,7 +44,7 @@ for n in 0 1; do
 done
 
 groups=(
-    "errors conversation sending_twice inbox wait"
+    "errors conversation first_message sending_twice inbox wait"
     "files many_processes killed_host rooms profile"
     "mcp mcp_limits recovery threads"
     "listen tui german spaces polls classic_sync"
@@ -62,6 +62,11 @@ missing=$(comm -23 <(sed -n 's/^def test_\([a-z0-9_]*\).*/\1/p' tests/e2e.py | s
 [ -z "$missing" ] || { echo "in no group: $missing"; exit 1; }
 
 pids=()
+# Someone who is in a room and has no device that could read there.
+for n in 0 1; do
+    register_new_matrix_user -c "$work/hs$n/hs.yaml" -u ghost -p pw --no-admin "http://localhost:$((port + n))" >/dev/null &
+    pids+=($!)
+done
 for i in "${!groups[@]}"; do
     for n in 1 2; do
         register_new_matrix_user -c "$work/hs$((i % 2))/hs.yaml" -u "g$i$n" -p pw --no-admin \

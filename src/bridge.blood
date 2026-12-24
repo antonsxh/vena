@@ -7,6 +7,7 @@ pub shareable extern service Bridge {
     fn submit(request: [u8]) -> i32 = "vena_submit";
     fn follow(request: [u8]) -> i32 = "vena_follow";
     fn next(timeout_ms: u64) -> i64 = "vena_next";
+    fn wake() = "vena_wake";
     fn take(mut out: [u8]) -> i64 = "vena_take";
     fn close() = "vena_close";
     fn serve(config: [u8]) -> i64 = "vena_serve";
@@ -95,6 +96,9 @@ pub fn follow(args: str, policy: Policy) needs { Bridge } {
 
 /// The next live event or submitted operation's outcome as JSON; empty when none came in time.
 pub fn next_event(timeout_ms: u64) -> str needs { Bridge } { taken(Bridge.next(timeout_ms)) }
+
+/// How long to wait where `Bridge.wake` ends the wait: looking up in between would only cost power.
+const LONG_WAIT: u64 = 3_600_000
 
 /// Starts listening for HTTP. Requests come from `next_event`, and each gets one `respond`.
 pub fn serve_on(config: str) -> Reply needs { Bridge } { Reply.parse(taken(Bridge.serve(config))) }

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tables of what bench.py measured.   report.py RESULTS.jsonl [NEWER THAN, in seconds since 1970]
 
-Each cell is the median, and in brackets the lowest and the highest value."""
+Each cell is the median, and in brackets the lowest and the highest value. `disturbed` counts the
+runs during which other programs were in the way until the last attempt; they are included."""
 import json, sys
 from collections import defaultdict
 from statistics import median
@@ -60,13 +61,14 @@ def main():
             keys = [k for k in SHOWN if any(k in e for entries in rows.values() for e in entries)]
             idle = part.startswith("idle")
             names = ["CPU, ms per s" if idle and k == "cpu" else SHOWN[k][0] for k in keys]
-            print(f"**{title}** ({account} account)\n\n| | runs | " + " | ".join(names) + " |")
-            print("|---|---|" + "---|" * len(keys))
+            print(f"**{title}** ({account} account)\n\n| | runs | disturbed | " + " | ".join(names) + " |")
+            print("|---|---|---|" + "---|" * len(keys))
             for name, entries in rows.items():
                 show = lambda k: (lambda v: f"{v * 1000:.2f}") if k == "cpu" and idle else SHOWN[k][1]
                 cells = [cell(v, show(k)) if (v := [e[k] for e in entries if k in e]) else "–" for k in keys]
                 runs = sum(1 for e in entries if e["part"] == part)
-                print(f"| {name} | {runs} | " + " | ".join(cells) + " |")
+                disturbed = sum(1 for e in entries if e["part"] == part and e.get("disturbed"))
+                print(f"| {name} | {runs} | {disturbed} | " + " | ".join(cells) + " |")
             print()
 
 
