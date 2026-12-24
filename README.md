@@ -28,6 +28,8 @@ One program, four ways in:
   <img src="assets/tui.svg" alt="The vena TUI: rooms on the left, an encrypted conversation on the right" width="860">
 </p>
 
+This page describes the current state of `main`. Release 0.1.0 does not have `vena serve`, several accounts, stickers, German and the rules for unverified devices yet.
+
 An agent that reports, asks and waits for the answer fits in two lines:
 
 ```sh
@@ -45,8 +47,6 @@ Vena (Latin for *vein*) is written in [Blood](https://github.com/anomalyco/blood
 tar -xzf vena-v*-linux-x86_64.tar.gz
 install -Dm755 vena-v*-linux-x86_64/vena ~/.local/bin/vena
 ```
-
-This page describes the current state of `main`. Release 0.1.0 does not have `vena serve`, several accounts, stickers, German and the rules for unverified devices yet.
 
 ## Build
 
