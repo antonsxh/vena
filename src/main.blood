@@ -12,19 +12,21 @@ pub struct Globals {
     pub version: bool = false
     /// Everything else, in order.
     pub rest: Vec<str> = []
+    /// The same words, by the `--account` they follow.
+    pub sections: Vec<Section> = []
 }
 
 pub fn parse_globals(argv: Vec<str>) -> Globals fails { Usage } {
-    let g = Globals {}
+    let g = Globals { sections: [Section { account: "", words: [] }] }
     let i: u64 = 0
     while i < argv.len() {
         let word = argv[i].clone()
         i += 1
         if word == "--" {
             // From here on it is all text, for the operation to read.
-            g.rest.push(word)
+            g.keep(word)
             while i < argv.len() {
-                g.rest.push(argv[i].clone())
+                g.keep(argv[i])
                 i += 1
             }
         } else if word == "--json" { g.json = true
@@ -37,9 +39,23 @@ pub fn parse_globals(argv: Vec<str>) -> Globals fails { Usage } {
             i += 1
         } else if word.starts_with("--home=") {
             g.home = word[7..word.len()].clone()
-        } else { g.rest.push(word) }
+        } else if word == "--account" || word.starts_with("--account=") {
+            let account = if word == "--account" {
+                if i >= argv.len() { fail Usage { message: "`--account` needs a name" } }
+                i += 1
+                argv[i - 1].clone()
+            } else { word[10..word.len()].clone() }
+            if account.is_empty() { fail Usage { message: "`--account` needs a name" } }
+            g.sections.push(Section { account, words: [] })
+        } else { g.keep(word) }
     }
     g
+}
+
+priv fn Globals.keep(mut g: Globals, word: str) {
+    g.rest.push(word.clone())
+    let last = g.sections.len() - 1
+    g.sections[last].words.push(word.clone())
 }
 
 /// The exit status scripts branch on.
@@ -86,6 +102,7 @@ vena: Matrix for agents, in the terminal
   vena mcp                     serve agents over the Model Context Protocol
   vena listen [--room ROOM]    print live events, one JSON object a line
   vena verify [@user:server]        verify a device or person by comparing emoji
+  vena accounts                list the accounts on this computer
   vena schema                  print every operation as JSON Schema
 
 Operations (`vena OPERATION --help` for the arguments):
@@ -110,6 +127,8 @@ TUI options:
 
 Everywhere:
   --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena)
+  --account NAME    another account beside it; NAME=FOLDER for one kept elsewhere.
+                    `tui` and `mcp` take several, and in `mcp` each is followed by its own options
   --json, --human   choose the output; JSON is the default when it is not a terminal
 
 Exit status: 0 done, 2 wrong arguments, 3 log in first, 4 not found, 5 not allowed,
@@ -149,12 +168,6 @@ priv fn secret(variable: str, prompt: str) -> str needs { std.sys.Env, std.sys.S
     let value = text.trim()
     if value.is_empty() { fail Usage { message: "nothing given; set $variable or pipe it in" } }
     value
-}
-
-/// Adds a field to a JSON object.
-priv fn with_field(args: str, key: str, value: str) -> str {
-    let sep = if args == "{}" { "" } else { "," }
-    "${args[0..args.len() - 1]}$sep${quote(key)}:${quote(value)}}"
 }
 
 priv fn data_dir(g: Globals) -> str needs { std.sys.Env } fails { Usage } {
@@ -288,7 +301,7 @@ priv fn listen(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usa
 }
 
 priv fn start(argv: Vec<str>) -> u8 needs {
-    Bridge, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+    Bridge, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
     std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
 } fails { Usage } {
     let g = parse_globals(argv)?
@@ -304,6 +317,9 @@ priv fn start(argv: Vec<str>) -> u8 needs {
     if name == "schema" {
         return say(schema())
     }
+    if name == "accounts" && !g.help {
+        return list_accounts(data_dir(g)?, g.json || (!g.human && !std.sys.Stdio.is_tty(1)))
+    }
     let op = find_op(name)
     if g.help {
         return say(if op is .Some(o) { op_help(o) } else { help() })
@@ -312,13 +328,17 @@ priv fn start(argv: Vec<str>) -> u8 needs {
         fail Usage { message: "there is no `$name`; `vena help` lists what there is" }
     }
     let json = g.json || (!g.human && !std.sys.Stdio.is_tty(1))
-    let opened = open(data_dir(g)?)
+    let accounts = accounts_of(data_dir(g)?, g.sections)?
+    if accounts.len() > 1 && name != "tui" && name != "mcp" {
+        fail Usage { message: "`$name` acts as one account at a time; only `tui` and `mcp` take several" }
+    }
+    let opened = open(accounts)
     if !opened.ok { return complain(opened, json) }
     if op is .Some(o) { return run_op(o, rest, json)? }
     if name == "listen" { return listen(rest)? }
-    if name == "mcp" { return serve_mcp(rest)? }
+    if name == "mcp" { return serve_mcp(accounts, g.sections)? }
     if name == "verify" { return verify(rest)? }
-    run_tui(rest)?
+    run_tui(accounts, rest)?
 }
 
 pub fn main() -> u8 {

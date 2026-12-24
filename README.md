@@ -15,7 +15,7 @@
   <img alt="Status: early" src="https://img.shields.io/badge/status-early-ff5a5f?labelColor=14070b">
 </p>
 
-One program, one account, three ways in:
+One program, three ways in:
 
 | | | |
 |---|---|---|
@@ -170,18 +170,38 @@ A message in an encrypted room that cannot be traced to a verified device of its
 
 An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven`, true or false, on each of them.
 
-## Several at once
+## Several accounts
+
+```sh
+vena --account work login @me:work.example   # beside the main account
+vena --account work rooms                    # any command, as that account
+vena accounts                                # which there are
+vena tui --account default --account work    # both in one window; Ctrl-O changes between them
+```
+
+`default` is the main account, the one you use without `--account`. `NAME=FOLDER` names one that is kept elsewhere, such as in a folder you used with `--home`.
+
+An MCP server can serve several, too. Every tool then needs an `account`, every answer names the one it is from, and limits hold for the account they follow:
+
+```sh
+claude mcp add matrix -- vena mcp --account default --read-only --account work --room "#builds:work.example"
+```
+
+An option before the first of several accounts is refused, because it could be meant for any. An account without options has no limits, so check the summary that the server writes to standard error when it starts.
+
+## Several processes
 
 The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder; when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
 
 ## Where things are
 
-The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
+The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it, readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
 
 | | |
 |---|---|
 | `src/spec.blood` | The operations. Command line, help, `schema` and MCP tools are all read from here |
 | `src/main.blood`, `src/mcp.blood`, `src/tui.blood` | The three ways in |
+| `src/accounts.blood`, `src/desk.blood` | Several accounts, and how the TUI holds them |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
 | `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |
 | `rust/src/trust.rs` | Who wrote a message, and how sure that is |

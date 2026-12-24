@@ -65,6 +65,16 @@ test "global options are taken out wherever they stand" {
     assert g.rest == ["send", "r", "--", "--human"]
 }
 
+priv fn folder_of(word: str) -> str { try { account_at("/data", word)?.folder } catch { Usage { .. } => "refused" } }
+
+test "an account is a folder below the main one, or one that is named" {
+    assert folder_of("default") == "/data" && folder_of("work") == "/data/accounts/work"
+    assert folder_of("work=/elsewhere/x") == "/elsewhere/x"
+    for bad in ["..", "a/b", "", "=x", "a=", ".hidden"] { assert folder_of(bad) == "refused" }
+    assert accounts_of("/data", parse_globals(["send"])?.sections)?[0].folder == "/data"
+    assert accounts_of("/data", parse_globals(["tui", "--account", "default", "--account", "work"])?.sections)?.len() == 2
+}
+
 test "exit codes separate what a script can do about it" {
     assert exit_code("invalid_args") == 2 && exit_code("not_logged_in") == 3
     assert exit_code("not_found") == 4 && exit_code("denied") == 5 && exit_code("device_not_verified") == 5

@@ -428,3 +428,54 @@ test "scrolling to the top asks for older messages once" {
     reply(mut c, "older", "!a", "{\"messages\":[${message("$$old", "older")}],\"before\":null}")
     assert c.messages.len() == 41 && c.messages[0].contains("older")
 }
+
+/// Two accounts, both with the room `!a` open, `work` on screen.
+priv fn desk() -> Desk {
+    let d = Desk.new(["work", "home"], Now { ms: 0, zone_s: 0 })
+    for c in mut d.chats {
+        reply(mut c, "rooms", "", ROOMS)
+        c.open_room(0)
+        reply(mut c, "shown", "!a", "{\"messages\":[]}")
+        let _ = asked(mut c)
+    }
+    d
+}
+
+priv fn arrival(account: str, body: str) -> str {
+    "{\"type\":\"message\",\"account\":\"$account\",\"notify\":true,\"room_id\":\"!a\",\"room_name\":\"Alpha\",\"message\":${message("$$n", body)}}"
+}
+
+test "each account gets its own events, and only the one on screen reads them" {
+    let d = desk()
+    d.on_event_json(arrival("home", "psst"))
+    assert d.chats[0].messages.is_empty() && d.chats[1].messages.len() == 1
+    assert d.chats[1].notices.len() == 1 && d.chats[1].notices[0].0 == "home: Alpha"
+    assert asked(mut d.chats[1]) == ["rooms"]
+    let _ = d.on_key(terminal.Event.Key { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert d.at == 1 && asked(mut d.chats[1]) == ["read"]
+    assert screen(mut d.chats[1], 90, 12).contains("Ctrl-O: work")
+}
+
+test "the other accounts show what waits in them" {
+    let d = desk()
+    d.on_event_json(r#"{"type":"reply","account":"home","tag":{"op":"rooms","room":""},"reply":{"ok":true,"data":{"rooms":[{"room_id":"!b","name":"Beta","unread":3,"state":"joined"}]}}}"#)
+    assert screen(mut d.chats[0], 90, 12).contains("Ctrl-O: home 3")
+    d.on_event_json(fn_step("requested").replace("\"type\"", "\"account\":\"home\",\"type\""))
+    assert d.chats[0].verifying is .None && d.chats[0].others == "home wants you"
+}
+
+test "/account goes to the one that is named" {
+    let d = desk()
+    for (name, at) in [("home", 1u64), ("nope", 1u64), ("work", 0u64)] {
+        d.chats[d.at].input.clear()
+        let _ = d.chats[d.at].input.insert("/account $name")
+        let _ = d.on_key(terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert d.at == at
+    }
+    assert d.chats[1].failed
+}
+
+test "one account alone has no name on screen" {
+    let d = Desk.new(["default"], Now { ms: 0, zone_s: 0 })
+    assert d.chats[0].account.is_empty() && !screen(mut d.chats[0], 90, 12).contains("Ctrl-O")
+}

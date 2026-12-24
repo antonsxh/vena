@@ -1,10 +1,12 @@
 namespace vena
 
-priv fn answer(o: Offer, line: str) -> str {
-    match handle(o, line) {
+priv fn answer(o: Offer, line: str) -> str { ask_all([o.clone()], line) }
+
+priv fn ask_all(offers: Vec<Offer>, line: str) -> str {
+    match handle(offers, line) {
         .Answer(text) => text,
         .Nothing => "nothing",
-        .Run { id, op, args } => "run $id $op $args",
+        .Run { id, op, args, policy } => "run $id $op $args${if offers.len() > 1 { " as ${policy.account} ${policy.json()}" } else { "" }}",
     }
 }
 
@@ -42,19 +44,22 @@ test "bad arguments come back as a result the model can read" {
 }
 
 test "logging in and files are not offered unasked" {
-    let tools = anyone().tools()
+    let everyone: Vec<Offer> = [anyone()]
+    let offered = tools(everyone)
     for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "key_sharing", "trust", "send_file", "download", "set_avatar"] {
-        assert !tools.contains("{\"name\":\"$hidden\"")
+        assert !offered.contains("{\"name\":\"$hidden\"")
         assert answer(anyone(), call_line(hidden, "{}")).contains("no tool")
     }
     let with_files = Offer { policy: Policy { root: "/tmp" } }
-    assert with_files.tools().contains("{\"name\":\"send_file\"")
+    let files_only: Vec<Offer> = [with_files]
+    assert tools(files_only).contains("{\"name\":\"send_file\"")
 }
 
 test "read-only offers nothing that changes anything" {
     let o = Offer { read_only: true, policy: Policy { root: "/tmp" } }
     for op in ops() { assert !o.has(op) || op.effect == .Read }
-    assert o.tools().contains("{\"name\":\"inbox\"")
+    let only: Vec<Offer> = [o.clone()]
+    assert tools(only).contains("{\"name\":\"inbox\"")
     assert answer(o, call_line("send", "{\"room\":\"r\",\"body\":\"b\"}")).contains("no tool")
 }
 
@@ -68,4 +73,53 @@ test "a room limit travels with every call and removes the ways around it" {
     assert o.policy.json() == "{\"rooms\":[\"!a:hs\"]}"
     assert answer(o, call_line("set_profile", "{\"name\":\"x\"}")).contains("no tool")
     assert answer(o, call_line("join", "{\"room\":\"#b:hs\"}")).contains("no tool")
+}
+
+priv fn two_accounts() -> Vec<Offer> {
+    [
+        Offer { user: "@me:work", read_only: true, policy: Policy { account: "work", rooms: ["!w:hs"] } },
+        Offer { user: "@me:home", policy: Policy { account: "home", root: "/tmp" } },
+    ]
+}
+
+test "with several accounts every call names the one that acts, under its own limits" {
+    let both = two_accounts()
+    assert ask_all(both, call_line("room", "{\"room\":\"r\"}")).contains("`account` is required")
+    assert ask_all(both, call_line("room", "{\"account\":\"work\",\"room\":\"r\"}")) == "run 7 room {\"room\":\"r\"} as work {\"rooms\":[\"!w:hs\"]}"
+    assert ask_all(both, call_line("room", "{\"account\":\"home\",\"room\":\"r\"}")) == "run 7 room {\"room\":\"r\"} as home {\"root\":\"/tmp\"}"
+    assert ask_all(both, call_line("room", "{\"account\":\"other\",\"room\":\"r\"}")).contains("invalid_args")
+    // Said twice, the first one counts and nothing of the second is left.
+    assert ask_all(both, call_line("room", "{\"account\":\"work\",\"room\":\"r\",\"account\":\"home\"}")) == "run 7 room {\"room\":\"r\"} as work {\"rooms\":[\"!w:hs\"]}"
+}
+
+test "a tool is offered only for the accounts that may use it" {
+    let both = two_accounts()
+    let send = ask_all(both, call_line("send", "{\"account\":\"work\",\"room\":\"r\",\"body\":\"b\"}"))
+    assert send.contains("invalid_args") && send.contains("one of home")
+    assert ask_all(both, call_line("send", "{\"account\":\"home\",\"room\":\"r\",\"body\":\"b\"}")).starts_with("run 7 send")
+    assert tools(both).contains("work is @me:work, read-only, only 1 room(s)")
+    let quiet: Vec<Offer> = [Offer { read_only: true, policy: Policy { account: "a" } }, Offer { read_only: true, policy: Policy { account: "b" } }]
+    assert !tools(quiet).contains("\"send\"")
+}
+
+test "an answer names the account it is from" {
+    assert tool_result(Reply { ok: true, data: "{\"a\":1}", error: "" }, "work").contains(quote("{\"a\":1,\"account\":\"work\"}"))
+    assert !tool_result(Reply { ok: true, data: "{\"a\":1}", error: "" }).contains("account")
+}
+
+priv fn words_of(argv: Vec<str>) -> str {
+    try {
+        let all = mcp_words(parse_globals(argv)?.sections)?
+        let each = [std.text.join(w, " ") for w in all]
+        std.text.join(each, " | ")
+    } catch { Usage { message } => message }
+}
+
+test "options belong to the account they follow, and none gets lost" {
+    assert words_of(["mcp", "--read-only"]) == "--read-only"
+    assert words_of(["--account", "a", "mcp", "--read-only"]) == "--read-only"
+    assert words_of(["mcp", "--read-only", "--account=a", "--room", "r"]) == "--read-only --room r"
+    assert words_of(["mcp", "--account", "a", "--room", "r", "--account", "b"]) == "--room r | "
+    assert words_of(["mcp", "--read-only", "--account", "a", "--account", "b"]).contains("before the first")
+    assert words_of(["--account", "a", "--account", "b", "mcp", "--read-only"]).contains("after `mcp`")
 }

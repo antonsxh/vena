@@ -47,4 +47,21 @@ pub fn list_at(c: std.json.Cursor, key: str) -> Vec<str> {
 
 pub fn cursor(s: str) -> std.json.Cursor from { s } { std.json.Cursor.new(s) }
 
+/// Adds a field to a JSON object.
+pub fn with_field(object: str, key: str, value: str) -> str {
+    let sep = if object == "{}" { "" } else { "," }
+    "${object[0..object.len() - 1]}$sep${quote(key)}:${quote(value)}}"
+}
+
+/// The same object without the field at `key`, however often it is there.
+pub fn without_field(object: str, key: str) -> str {
+    let parts: Vec<str> = []
+    let fields = cursor(object)
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let name = f.key_str() ?? ""
+        if name != key { parts.push("${quote(name)}:${raw_text(f.value)}") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
 pub fn one_of(s: str, names: Vec<str>) -> bool { names.contains(s) }

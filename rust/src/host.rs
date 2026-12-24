@@ -101,8 +101,10 @@ enum Link {
     There(UnixStream),
 }
 
-/// This process's view of the account, whether it hosts it or not.
+/// This process's view of one account, whether it hosts it or not.
 pub struct Engine {
+    /// What this process calls the account. Its live events carry it.
+    name: String,
     data_dir: PathBuf,
     host: Mutex<Option<Arc<Host>>>,
     events: mpsc::Sender<Value>,
@@ -110,10 +112,27 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(data_dir: PathBuf, events: mpsc::Sender<Value>) -> Result<Self, OpError> {
+    pub fn new(
+        name: String,
+        data_dir: PathBuf,
+        events: mpsc::Sender<Value>,
+    ) -> Result<Self, OpError> {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Self { data_dir, host: Mutex::new(None), events, closing: watch::channel(false).0 })
+        let (host, closing) = (Mutex::new(None), watch::channel(false).0);
+        Ok(Self { name, data_dir, host, events, closing })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Hands a live event to this process. False when nobody listens any more.
+    fn deliver(&self, mut event: Value) -> bool {
+        if event.is_object() {
+            event["account"] = json!(self.name);
+        }
+        self.events.send(event).is_ok()
     }
 
     async fn link(&self) -> Result<Link, OpError> {
@@ -201,9 +220,7 @@ impl Engine {
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         };
-                        if ops::visible(&request, &event)
-                            && self.events.send((*event).clone()).is_err()
-                        {
+                        if ops::visible(&request, &event) && !self.deliver((*event).clone()) {
                             return;
                         }
                     }
@@ -213,13 +230,13 @@ impl Engine {
                         let mut lines = BufReader::new(stream).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
                             let Ok(event) = serde_json::from_str(&line) else { continue };
-                            if self.events.send(event).is_err() {
+                            if !self.deliver(event) {
                                 return;
                             }
                         }
                     }
                     // Events between the two hosts are lost to us, so say so.
-                    let _ = self.events.send(json!({ "type": "gap" }));
+                    self.deliver(json!({ "type": "gap" }));
                 }
                 Err(_) => sleep(Duration::from_secs(1)).await,
             }

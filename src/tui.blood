@@ -73,6 +73,14 @@ pub struct Request { pub tag: str, pub op: str, pub args: str }
 
 pub struct Chat {
     pub me: str = ""
+    /// The name of the account, when there are several.
+    pub account: str = ""
+    /// Whether this account is the one on screen.
+    pub shown: bool = true
+    /// The other accounts and what waits there, in a line.
+    pub others: str = ""
+    /// An account to change to.
+    pub wanted_account: str = ""
     /// The rooms on the left: `all` within the chosen space.
     pub rooms: Vec<RoomRow> = []
     pub all: Vec<RoomRow> = []
@@ -175,7 +183,7 @@ priv fn Chat.explain(mut c: Chat, error: std.json.Cursor) {
     c.panel.push("Esc closes")
 }
 
-priv fn Chat.warn(mut c: Chat, text: str) {
+pub fn Chat.warn(mut c: Chat, text: str) {
     c.status = one_line(text)
     c.failed = true
 }
@@ -233,8 +241,8 @@ priv fn Chat.reload(mut c: Chat) {
 }
 
 /// What the person is looking at counts as read.
-priv fn Chat.mark_read(mut c: Chat) {
-    if c.open.is_empty() || c.scroll > 0 || c.pane != .Room { return }
+pub fn Chat.mark_read(mut c: Chat) {
+    if !c.shown || c.open.is_empty() || c.scroll > 0 || c.pane != .Room { return }
     for r in mut c.rooms {
         if r.id == c.open {
             r.unread = 0
@@ -255,7 +263,7 @@ priv fn Chat.set_rooms(mut c: Chat, data: std.json.Cursor) {
             spaces.push(Space { id, name })
             continue
         }
-        let seen = id == c.open && c.scroll == 0 && c.pane == .Room
+        let seen = c.shown && id == c.open && c.scroll == 0 && c.pane == .Room
         rows.push(RoomRow {
             name
             unread: if seen { 0 } else { number_at(r, "unread") }
@@ -385,9 +393,10 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
     }
     if c.failed && c.status.starts_with("Offline") { c.say("") }
     let here = text_at(e, "room_id") == c.open && !c.open.is_empty()
-    if flag_at(e, "notify") && c.notify && (!here || !c.focused) {
+    if flag_at(e, "notify") && c.notify && (!here || !c.focused || !c.shown) {
         let m = cursor(raw_at(e, "message"))
-        c.notices.push((one_line(text_at(e, "room_name")), one_line("${if doubt_of(m).is_empty() { "" } else { "UNVERIFIED " }}${text_at(m, "sender")}: ${body_of(m)}")))
+        let place = if c.account.is_empty() { "" } else { "${c.account}: " }
+        c.notices.push((one_line("$place${text_at(e, "room_name")}"), one_line("${if doubt_of(m).is_empty() { "" } else { "UNVERIFIED " }}${text_at(m, "sender")}: ${body_of(m)}")))
     }
     if here && kind == "message" && (c.pane == .Room || c.pane is .Thread { .. }) {
         let m = raw_at(e, "message")
@@ -491,6 +500,7 @@ priv fn Chat.verification(mut c: Chat, step: std.json.Cursor) {
     }
     let device = text_at(step, "device_id")
     let who = one_line("${text_at(step, "user_id")}${if device.is_empty() { "" } else { ", device $device" }}")
+    if !c.shown && state == "requested" { c.notices.push((c.account.clone(), "$who wants to verify")) }
     c.verifying = .Some(Verifying { flow, state, who, emoji: emoji_line(step) })
 }
 
@@ -521,6 +531,12 @@ pub fn Chat.pick_by(mut c: Chat, down: bool) {
     }
     c.pick = text_at(cursor(c.messages[at]), "event_id")
     if at == 0 { c.load_older() }
+    c.say_keys()
+}
+
+pub fn Chat.pick_message(mut c: Chat, event: str) {
+    c.panel = []
+    c.pick = event.clone()
     c.say_keys()
 }
 
@@ -628,6 +644,7 @@ Keys
   Up, Down          choose a room; Enter with nothing typed opens it
   Tab               pick a message; its keys are shown below
   Shift-Tab         next space
+  Ctrl-O            next account, if there are several
   PgUp, PgDn        scroll
   Esc               back
   Ctrl-C            quit
@@ -636,6 +653,7 @@ Commands
   /join ROOM   /leave   /dm @USER   /invite @USER   /topic TEXT
   /kick @USER   /ban @USER   /unban @USER
   /threads   /pins   /file PATH   /poll QUESTION | ANSWER | ANSWER
+  /account NAME
   /profile [@USER]   /name NEW NAME   /avatar PATH
   /devices [@USER]   /verify [@USER]   /trust @USER
   //text sends a message that starts with a slash
@@ -651,6 +669,9 @@ priv fn Chat.command(mut c: Chat, line: str) {
     if name == "/help" {
         c.panel = HELP.lines()
         c.say("Esc closes")
+        return
+    } else if name == "/account" && given {
+        c.wanted_account = rest.clone()
         return
     } else if name == "/join" && given { c.ask("join", rest, room_args(rest))
     } else if name == "/dm" && given { c.ask("create", "", "{\"direct\":true,\"invite\":[${quote(rest)}]}")
@@ -904,8 +925,13 @@ pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
 
 priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: th.sunken, clip: true }) { mut v =>
-        let header = if c.spaces.is_empty() { 0u64 } else { 1u64 }
-        if header > 0 {
+        let header: u64 = if c.spaces.is_empty() { 0 } else { 1 }
+        if !c.account.is_empty() {
+            header += 2
+            v_text(mut v, ui.tokens.fit("  ${c.account}", width.to_u64(), .Right), th.title)
+            v_text(mut v, ui.tokens.fit("  Ctrl-O: ${c.others}", width.to_u64(), .Right), th.quiet)
+        }
+        if !c.spaces.is_empty() {
             let name = "All rooms"
             for s in c.spaces { if s.id == c.space { name = s.name.clone() } }
             v.text(ui.tokens.fit("  $name (Shift-Tab)", width.to_u64(), .Right), tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
@@ -1072,7 +1098,7 @@ priv fn pixel(p: Picture, x: u64, y: u64) -> tui.Color {
 }
 
 /// Sends what is due: requests to the bridge, notifications to the terminal.
-priv fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdio } {
+pub fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdio } {
     let notices = std.mem.take(mut c.notices)
     if !notices.is_empty() {
         // One for all that came at once; a terminal without notifications rings its bell.
@@ -1086,7 +1112,7 @@ priv fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Std
         try { std.sys.Stdio.write_out(direct)? } catch { std.sys.IoError { .. } => c.images = false }
     }
     let requests = std.mem.take(mut c.outbox)
-    for r in requests { submit(r.tag, r.op, r.args, Policy {}) }
+    for r in requests { submit(r.tag, r.op, r.args, Policy { account: c.account.clone() }) }
 }
 
 /// Hands everything the bridge has to say to the interface, and wakes it.
@@ -1099,7 +1125,7 @@ priv fn pump(done: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: t
     }
 }
 
-pub fn run_tui(argv: Vec<str>) -> u8 needs {
+pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
     Bridge, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
 } fails { Usage } {
@@ -1124,45 +1150,44 @@ pub fn run_tui(argv: Vec<str>) -> u8 needs {
     defer std.sync.Channel.release(inbox)
     let waker = wake.waker()
     let done = std.sync.Atomic.new(false)
-    let chat = Chat.new(now())
-    chat.images = !flag_at(options, "no_images")
-    chat.graphics = graphics_of(caps)
-    chat.notify = !flag_at(options, "no_notify")
+    let desk = Desk.new([a.name.clone() for a in accounts], now())
+    for c in mut desk.chats {
+        c.images = !flag_at(options, "no_images")
+        c.graphics = graphics_of(caps)
+        c.notify = !flag_at(options, "no_notify")
+        follow("{}", Policy { account: c.account.clone() })
+    }
     let status: i32 = 0
-    follow("{}", Policy {})
-    chat.flush(caps)
+    desk.flush(caps)
     scope {
         let pumping = fork { pump(done, inbox, waker) }
         status = tui.run(
-            mut rt, mut chat, config, wake, inbox,
-            { mut c, mut v =>
-                draw(mut c, mut v)
-                c.flush(caps)
-                if c.sixel_due {
+            mut rt, mut desk, config, wake, inbox,
+            { mut d, mut v =>
+                draw(mut d.chats[d.at], mut v)
+                d.flush(caps)
+                if d.chats[d.at].sixel_due {
                     // Comes back once this frame is on screen.
-                    c.sixel_due = false
+                    d.chats[d.at].sixel_due = false
                     let _ = inbox.try_send(.Painted)
                     let _ = waker.wake()
                 }
             },
-            { mut c, move msg =>
-                c.now = now()
+            { mut d, move msg =>
+                let time = now()
+                for c in mut d.chats { c.now = time }
                 match move msg {
-                    .Bridge(json) => c.on_event_json(json),
-                    .Open(at) => c.open_room(at),
-                    .Painted => c.on_painted(),
-                    .Pick(event) => {
-                        c.panel = []
-                        c.pick = event
-                        c.say_keys()
-                    },
+                    .Bridge(json) => d.on_event_json(json),
+                    .Open(at) => d.chats[d.at].open_room(at),
+                    .Painted => d.chats[d.at].on_painted(),
+                    .Pick(event) => d.chats[d.at].pick_message(event),
                 }
-                c.flush(caps)
+                d.flush(caps)
                 tui.Action.Redraw
             },
-            { mut c, ev, rx =>
-                let action = c.on_key(ev, rx)
-                c.flush(caps)
+            { mut d, ev, rx =>
+                let action = d.on_key(ev, rx)
+                d.flush(caps)
                 action
             },
         )
@@ -1170,7 +1195,7 @@ pub fn run_tui(argv: Vec<str>) -> u8 needs {
         std.sync.Channel.close(inbox)
         std.tasks.Task.join_ok(move pumping)
     }
-    if chat.sent_pictures > 0 { let _ = say(KITTY_CLEAR) }
+    if caps.kind == .Kitty || caps.kind == .Ghostty { let _ = say(KITTY_CLEAR) }
     Bridge.close()
     if status == 0 { 0 } else { 1 }
 }

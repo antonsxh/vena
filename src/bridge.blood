@@ -11,8 +11,11 @@ pub shareable extern service Bridge {
     fn close() = "vena_close";
 }
 
-/// What the caller may touch, as the bridge enforces it.
+/// Which account the caller acts as and what it may touch, as the bridge enforces it. The two travel
+/// together, so that one account can never act under the limits of another.
 pub struct Policy {
+    /// May stay empty while only one account is open.
+    pub account: str = ""
     /// The only rooms allowed, by ID. Empty allows all.
     pub rooms: Vec<str> = []
     /// The only folder files may be read from or written to. Empty allows any.
@@ -62,22 +65,29 @@ priv fn taken(len: i64) -> str needs { Bridge } {
     std.text.from_utf8(out) ?? ""
 }
 
-pub fn open(data_dir: str) -> Reply needs { Bridge } {
-    Reply.parse(taken(Bridge.open("{\"data_dir\":${quote(data_dir)}}")))
+pub fn open(accounts: Vec<Account>) -> Reply needs { Bridge } {
+    let all = ["{\"name\":${quote(a.name)},\"data_dir\":${quote(a.folder)}}" for a in accounts]
+    Reply.parse(taken(Bridge.open("{\"accounts\":[${std.text.join(all, ",")}]}")))
+}
+
+/// What a request says about its caller. It comes last, where nothing in the arguments can replace it.
+priv fn caller(p: Policy) -> str {
+    let account = if p.account.is_empty() { "" } else { ",\"account\":${quote(p.account)}" }
+    "\"policy\":${p.json()}$account"
 }
 
 /// Runs `op` with a JSON object of arguments, and blocks until it is done.
 pub fn call(op: str, args: str, policy: Policy) -> Reply needs { Bridge } {
-    Reply.parse(taken(Bridge.call("{\"op\":${quote(op)},\"args\":$args,\"policy\":${policy.json()}}")))
+    Reply.parse(taken(Bridge.call("{\"op\":${quote(op)},\"args\":$args,${caller(policy)}}")))
 }
 
 /// Starts `op` without waiting. The outcome comes from `next_event`, carrying `tag` (JSON).
 pub fn submit(tag: str, op: str, args: str, policy: Policy) needs { Bridge } {
-    let _ = Bridge.submit("{\"tag\":$tag,\"op\":${quote(op)},\"args\":$args,\"policy\":${policy.json()}}")
+    let _ = Bridge.submit("{\"tag\":$tag,\"op\":${quote(op)},\"args\":$args,${caller(policy)}}")
 }
 
 pub fn follow(args: str, policy: Policy) needs { Bridge } {
-    let _ = Bridge.follow("{\"args\":$args,\"policy\":${policy.json()}}")
+    let _ = Bridge.follow("{\"args\":$args,${caller(policy)}}")
 }
 
 /// The next live event or submitted operation's outcome as JSON; empty when none came in time.

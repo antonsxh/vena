@@ -57,7 +57,7 @@ class Account:
 class Mcp:
     def __init__(self, account, *options):
         self.p = subprocess.Popen(account.cmd("mcp", *options), stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.replies, self.n, self.cond = {}, 0, threading.Condition()
         threading.Thread(target=self.read, daemon=True).start()
         self.info = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -72,7 +72,10 @@ class Mcp:
                 self.cond.notify_all()
 
     def write(self, message):
-        self.p.stdin.write(json.dumps(message) + "\n")
+        self.write_line(json.dumps(message))
+
+    def write_line(self, line):
+        self.p.stdin.write(line + "\n")
         self.p.stdin.flush()
 
     def start(self, method, params=None):
@@ -103,11 +106,11 @@ class Mcp:
 class Screen:
     """The TUI in a pseudo-terminal, read as the bytes it writes."""
 
-    def __init__(self, account):
+    def __init__(self, account, *options):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", COLUMNS="100", LINES="30")
-            os.execv(BIN, account.cmd("tui"))
+            os.execv(BIN, account.cmd("tui", *options))
         import fcntl, struct, termios
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
         self.seen = b""
@@ -532,6 +535,64 @@ def test_mcp_limits(a, b, room):
     assert "send" not in {t["name"] for t in m.ask("tools/list")["tools"]}
     assert "error" in m.result(m.tool("send", room=room, body="no"))
     m.close()
+
+
+def test_accounts(a, b, room):
+    """Two accounts below one folder, in one MCP server and one TUI, each within its own limits."""
+    one = Account("many", a.user, a.password)
+    two = Account("many", b.user, b.password)
+    two.cmd = lambda *args: [BIN, "--home", str(two.home), "--account", "work", *args]
+    one.login()
+    two.login()
+    found = one.ok("accounts")["accounts"]
+    assert [(x["account"], x["user_id"]) for x in found] == [("default", a.user), ("work", b.user)]
+    one.fails("invalid_args", 2, "--account", "default", "--account", "work", "rooms")
+    for account in (one, two):
+        account.ok("key-sharing", "all")
+    hidden = one.ok("create", "--name", "hidden", "--unencrypted")["room_id"]
+
+    m = Mcp(one, "--account", "default", "--room", room, "--account", "work", "--read-only")
+    tools = {t["name"]: t["inputSchema"] for t in m.ask("tools/list")["tools"]}
+    assert tools["messages"]["properties"]["account"]["enum"] == ["default", "work"]
+    assert tools["send"]["properties"]["account"]["enum"] == ["default"] and "create" not in tools
+    failed, sent = m.data(m.tool("send", account="default", room=room, body="from the first"))
+    assert not failed and sent["account"] == "default", sent
+    failed, page = m.data(m.tool("messages", account="work", room=room))
+    assert not failed and page["messages"][-1]["sender"] == a.user and page["account"] == "work"
+    assert m.data(m.tool("send", room=room, body="who?"))[1]["error"]["code"] == "invalid_args"
+    assert m.data(m.tool("send", account="work", room=room, body="no"))[1]["error"]["code"] == "invalid_args"
+    assert m.data(m.tool("messages", account="default", room=hidden))[1]["error"]["code"] == "denied"
+    # The other account's limits do not come along with its name said a second time.
+    m.n += 1
+    m.write_line('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"messages","arguments":'
+                 '{"account":"default","room":"%s","account":"work"}}}' % (m.n, hidden))
+    assert m.data(m.n)[1]["error"]["code"] == "denied"
+    assert m.close() == 0
+
+    name = b.ok("room", room)["name"].split()[1]
+    s = Screen(one, "--account", "default", "--account", "work")
+    s.until("Ctrl-O")
+    s.until(name)
+    s.type("\x0f")
+    s.until("default")
+    # The second account may still be fetching its rooms, and then there is nothing to open yet.
+    end = time.time() + 20
+    while b"from the first" not in s.seen and time.time() < end:
+        s.type("\r")
+        try:
+            s.until("from the first", timeout=2)
+        except AssertionError:
+            pass
+    s.until("from the first", timeout=1)
+    s.type("as the second\r")
+    s.until("as the second")
+    end = time.time() + 15
+    while a.ok("messages", room)["messages"][-1]["body"] != "as the second":
+        assert time.time() < end, "the message never arrived"
+    assert a.ok("messages", room)["messages"][-1]["sender"] == b.user
+    assert s.quit() == 0
+    one.ok("logout")
+    two.ok("logout")
 
 
 def test_many_processes(a, b, room):

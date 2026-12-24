@@ -586,7 +586,7 @@ async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
             "already_logged_in",
             format!("already logged in as {}", session.me),
         )
-        .hint("`vena logout` first, or use another --home"));
+        .hint("`vena logout` first, or log in beside it with `vena --account NAME login`"));
     }
     let credentials = if args.flag("oauth") {
         Credentials::OAuth

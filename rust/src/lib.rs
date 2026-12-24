@@ -15,6 +15,7 @@ mod verify;
 use std::{
     cell::RefCell,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
@@ -22,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
@@ -32,7 +34,7 @@ use crate::{
 
 struct Bridge {
     runtime: tokio::runtime::Runtime,
-    engine: Arc<Engine>,
+    engines: Vec<Arc<Engine>>,
     events: Mutex<Receiver<Value>>,
     sender: Sender<Value>,
     submitted: Mutex<JoinSet<()>>,
@@ -65,14 +67,52 @@ unsafe fn json_in(ptr: *const u8, len: usize) -> Option<Value> {
     serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, len) }).ok()
 }
 
+/// The accounts to open: a name for each, and the folder it lives in.
+fn folders(config: &Value) -> Result<Vec<(String, PathBuf)>, OpError> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for account in config["accounts"].as_array().into_iter().flatten() {
+        let name = account["name"].as_str().unwrap_or_default().to_owned();
+        let folder = account["data_dir"].as_str().ok_or_else(|| OpError::invalid("no folder"))?;
+        std::fs::create_dir_all(folder)?;
+        // Through links too: two names for one account would get around the limits of one of them.
+        let folder = std::fs::canonicalize(folder)?;
+        if let Some((other, _)) = out.iter().find(|(n, f)| *n == name || *f == folder) {
+            return Err(OpError::invalid(format!("`{other}` and `{name}` are the same account")));
+        }
+        out.push((name, folder));
+    }
+    if out.is_empty() {
+        return Err(OpError::invalid("no account"));
+    }
+    Ok(out)
+}
+
+impl Bridge {
+    /// The account a request is for. With several, it has to say which: nothing is guessed.
+    fn engine(&self, request: &Value) -> Result<Arc<Engine>, OpError> {
+        let found = match (request["account"].as_str(), self.engines.as_slice()) {
+            (None, [only]) => Some(only),
+            (Some(name), all) => all.iter().find(|e| e.name() == name),
+            (None, _) => None,
+        };
+        let names: Vec<&str> = self.engines.iter().map(|e| e.name()).collect();
+        found.cloned().ok_or_else(|| {
+            OpError::invalid(format!("`account` must be one of: {}", names.join(", ")))
+        })
+    }
+}
+
 fn bridge(config: &Value) -> Result<Bridge, OpError> {
-    let folder = config["data_dir"].as_str().ok_or_else(|| OpError::invalid("no data folder"))?;
+    let folders = folders(config)?;
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let (sender, receiver) = channel();
-    let engine = Arc::new(Engine::new(std::path::absolute(folder)?, sender.clone())?);
+    let mut engines = Vec::new();
+    for (name, folder) in folders {
+        engines.push(Arc::new(Engine::new(name, folder, sender.clone())?));
+    }
     let submitted = Mutex::new(JoinSet::new());
-    Ok(Bridge { runtime, engine, events: Mutex::new(receiver), sender, submitted })
+    Ok(Bridge { runtime, engines, events: Mutex::new(receiver), sender, submitted })
 }
 
 /// Prepares the library. Leaves an envelope to take; touches neither network nor account.
@@ -134,11 +174,14 @@ pub unsafe extern "C" fn vena_call(ptr: *const u8, len: usize) -> i64 {
     };
     let Some(bridge) = BRIDGE.get() else { return failure("internal", "not opened") };
     prepare(&mut request);
-    put(&bridge.runtime.block_on(answer(bridge.engine.clone(), request)))
+    put(&match bridge.engine(&request) {
+        Ok(engine) => bridge.runtime.block_on(answer(engine, request)),
+        Err(error) => envelope(Err(error)),
+    })
 }
 
 /// Starts one operation and returns at once. Its outcome arrives through `vena_next` as
-/// `{"type": "reply", "tag": <the request's tag>, "reply": <envelope>}`.
+/// `{"type": "reply", "account": <name>, "tag": <the request's tag>, "reply": <envelope>}`.
 ///
 /// # Safety
 /// `ptr` must point to `len` readable bytes.
@@ -148,14 +191,19 @@ pub unsafe extern "C" fn vena_submit(ptr: *const u8, len: usize) -> i32 {
     let Some(mut request) = (unsafe { json_in(ptr, len) }) else { return -1 };
     let Some(bridge) = BRIDGE.get() else { return -1 };
     prepare(&mut request);
-    let (engine, sender) = (bridge.engine.clone(), bridge.sender.clone());
+    let (engine, sender) = (bridge.engine(&request), bridge.sender.clone());
     let mut submitted = bridge.submitted.lock().unwrap_or_else(|e| e.into_inner());
     while submitted.try_join_next().is_some() {}
     submitted.spawn_on(
         async move {
             let tag = request["tag"].take();
-            let reply = answer(engine, request).await;
-            let _ = sender.send(json!({ "type": "reply", "tag": tag, "reply": reply }));
+            let account = request["account"].clone();
+            let reply = match engine {
+                Ok(engine) => answer(engine, request).await,
+                Err(error) => envelope(Err(error)),
+            };
+            let reply = json!({ "type": "reply", "account": account, "tag": tag, "reply": reply });
+            let _ = sender.send(reply);
         },
         bridge.runtime.handle(),
     );
@@ -172,7 +220,7 @@ pub unsafe extern "C" fn vena_follow(ptr: *const u8, len: usize) -> i32 {
     let Some(mut request) = (unsafe { json_in(ptr, len) }) else { return -1 };
     let Some(bridge) = BRIDGE.get() else { return -1 };
     request["op"] = json!("follow");
-    let engine = bridge.engine.clone();
+    let Ok(engine) = bridge.engine(&request) else { return -1 };
     bridge.runtime.spawn(async move { engine.follow(request).await });
     0
 }
@@ -206,7 +254,7 @@ pub unsafe extern "C" fn vena_take(out: *mut u8, cap: usize) -> i64 {
     })
 }
 
-/// Lets go of the account: ends waits, finishes every other call, stops syncing and releases the
+/// Lets go of the accounts: ends waits, finishes every other call, stops syncing and releases the
 /// lock. The outcomes of submitted operations are ready for `vena_next` when it returns.
 #[unsafe(no_mangle)]
 pub extern "C" fn vena_close() {
@@ -214,9 +262,51 @@ pub extern "C" fn vena_close() {
     let submitted =
         std::mem::take(&mut *bridge.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let close = async {
-        bridge.engine.end_waits();
+        bridge.engines.iter().for_each(|engine| engine.end_waits());
         submitted.join_all().await;
-        bridge.engine.stop().await;
+        join_all(bridge.engines.iter().map(|engine| engine.stop())).await;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| bridge.runtime.block_on(close)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_names_for_one_account_are_refused() {
+        let base = std::env::temp_dir().join(format!("vena-ffi-accounts-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::os::unix::fs::symlink(base.join("a"), base.join("link")).unwrap();
+        let open = |list: &[(&str, &str)]| {
+            let list: Vec<Value> = list
+                .iter()
+                .map(|(name, folder)| json!({ "name": name, "data_dir": base.join(folder) }))
+                .collect();
+            folders(&json!({ "accounts": list }))
+        };
+        assert_eq!(open(&[("a", "a"), ("b", "b")]).unwrap().len(), 2);
+        assert!(open(&[("a", "a"), ("b", "link")]).is_err());
+        assert!(open(&[("a", "a"), ("a", "b")]).is_err());
+        assert!(open(&[]).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn with_several_accounts_a_request_has_to_name_one() {
+        let base = std::env::temp_dir().join(format!("vena-ffi-engines-{}", std::process::id()));
+        let config = |names: &[&str]| {
+            let list: Vec<Value> =
+                names.iter().map(|n| json!({ "name": n, "data_dir": base.join(n) })).collect();
+            bridge(&json!({ "accounts": list })).unwrap()
+        };
+        let one = config(&["work"]);
+        assert_eq!(one.engine(&json!({})).unwrap().name(), "work");
+        let two = config(&["work", "home"]);
+        assert_eq!(two.engine(&json!({ "account": "home" })).unwrap().name(), "home");
+        for request in [json!({}), json!({ "account": "other" }), json!({ "account": 1 })] {
+            assert_eq!(two.engine(&request).err().unwrap().code, "invalid_args");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
