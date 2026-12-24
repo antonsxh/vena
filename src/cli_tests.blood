@@ -1,0 +1,89 @@
+namespace vena
+
+priv fn parsed(name: str, argv: Vec<str>) -> str fails { Usage } {
+    let .Some(op) = find_op(name) else { fail Usage { message: "no operation $name" } }
+    parse_args(op, argv)?
+}
+
+priv fn refusal(name: str, argv: Vec<str>) -> str {
+    try { parsed(name, argv)? } catch { Usage { message } => message }
+}
+
+test "words fill the positional arguments in order" {
+    assert parsed("send", ["!r:hs", "hello there"])? == r#"{"room":"!r:hs","body":"hello there"}"#
+}
+
+test "options take values either way, and lists repeat" {
+    let got = parsed("send", ["r", "b", "--reply-to=$$e", "--mention", "@a:hs", "--mention=@b:hs", "--notice"])?
+    let c = cursor(got)
+    assert text_at(c, "reply_to") == "$$e"
+    assert flag_at(c, "notice")
+    assert list_at(c, "mention") == ["\"@a:hs\"", "\"@b:hs\""]
+}
+
+test "text may start with a dash, and after two dashes with anything" {
+    assert text_at(cursor(parsed("send", ["r", "- item"])?), "body") == "- item"
+    assert text_at(cursor(parsed("send", ["r", "--", "--json"])?), "body") == "--json"
+}
+
+test "text is escaped into the JSON" {
+    let c = cursor(parsed("send", ["r", "a \"b\"\n\\c"])?)
+    assert text_at(c, "body") == "a \"b\"\n\\c"
+}
+
+test "mistakes are named" {
+    assert refusal("send", ["r"]).contains("needs <body>")
+    assert refusal("send", ["r", "a", "b"]).contains("unexpected `b`")
+    assert refusal("send", ["r", "a", "--nope"]).contains("no option `--nope`")
+    assert refusal("send", ["r", "a", "--format", "html"]).contains("markdown, plain")
+    assert refusal("messages", ["r", "--limit", "many"]).contains("whole number")
+    assert refusal("messages", ["r", "--limit"]).contains("needs a value")
+    assert refusal("messages", ["r", "--limit", "1", "--limit", "2"]).contains("twice")
+}
+
+test "agents' arguments are checked against the same table" {
+    let .Some(op) = find_op("messages") else { assert false; return }
+    check_args(op, r#"{"room":"r","limit":3,"before":null}"#)?
+    for bad in [r#"{"limit":3}"#, r#"{"room":"r","limit":"3"}"#, r#"{"room":"r","limt":3}"#, r#"[]"#, r#"{"room":7}"#] {
+        assert (try check_args(op, bad)).is_err()
+    }
+}
+
+test "every operation has a valid schema and help" {
+    for op in ops() {
+        let c = cursor(op.schema())
+        assert text_at(c, "type") == "object"
+        assert !raw_at(c, "properties").is_empty()
+        assert op_help(op).contains(op.help)
+    }
+    assert list_at(cursor(schema()), "operations").len() == ops().len()
+}
+
+test "global options are taken out wherever they stand" {
+    let g = parse_globals(["--home", "/x", "send", "r", "--json", "--", "--human"])?
+    assert g.home == "/x" && g.json && !g.human
+    assert g.rest == ["send", "r", "--", "--human"]
+}
+
+test "exit codes separate what a script can do about it" {
+    assert exit_code("invalid_args") == 2 && exit_code("not_logged_in") == 3
+    assert exit_code("not_found") == 4 && exit_code("denied") == 5
+    assert exit_code("network") == 6 && exit_code("timeout") == 7 && exit_code("internal") == 1
+}
+
+test "piped text replaces only the body" {
+    assert replace_text(r#"{"room":"-","body":"-"}"#, "body", "a\nb") == r#"{"room":"-","body":"a\nb"}"#
+}
+
+test "dates are shown only for other days" {
+    // 2026-12-24 13:05 UTC, and one hour east of it.
+    let t: u64 = 1_798_117_500_000
+    assert when(t, t, 0) == "13:05"
+    assert when(t, t, 3600) == "14:05"
+    assert when(t, t + 86_400_000, 0) == "2026-12-24 13:05"
+}
+
+test "escape sequences in messages do not reach the terminal" {
+    let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"\u001b]0;owned\u0007x","event_id":"$e"}"#), Now { ms: 0, zone_s: 0 })
+    assert !line.contains("\u{1b}") && !line.contains("\u{7}")
+}

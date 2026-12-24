@@ -1,0 +1,17 @@
+Package {
+    name: "vena"
+    version: "0.1.0"
+    entry: "vena.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["vena_open", "vena_call", "vena_submit", "vena_follow", "vena_next", "vena_take", "vena_close"]
+        linux: Link { libs: ["vena_ffi", "m"], lib_dirs: ["native"] }
+        macos: Link {
+            libs: ["vena_ffi"]
+            lib_dirs: ["native"]
+            frameworks: ["CoreFoundation", "Security", "SystemConfiguration"]
+        }
+    }
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

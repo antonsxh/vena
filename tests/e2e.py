@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""End-to-end tests of vena against a real homeserver.
+
+    tests/e2e.py HOMESERVER USER1 PASSWORD1 USER2 PASSWORD2 [TEST...]
+
+Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
+"""
+import json, os, pty, select, subprocess, sys, tempfile, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+BIN = str(Path(__file__).resolve().parent.parent / "vena")
+SERVER, U1, P1, U2, P2 = sys.argv[1:6]
+WORK = Path(tempfile.mkdtemp(prefix="vena-"))
+
+
+class Account:
+    def __init__(self, name, user, password):
+        self.home, self.user, self.password = WORK / name, user, password
+
+    def cmd(self, *args):
+        return [BIN, "--home", str(self.home), *args]
+
+    def raw(self, *args, stdin="", env=None, timeout=20):
+        return subprocess.run(self.cmd(*args), input=stdin, text=True, capture_output=True,
+                              timeout=timeout, env={**os.environ, **(env or {})})
+
+    def ok(self, *args, **kw):
+        r = self.raw(*args, **kw)
+        assert r.returncode == 0, f"{args}: exit {r.returncode}\n{r.stdout}\n{r.stderr}"
+        return json.loads(r.stdout)
+
+    def fails(self, code, exit_code, *args, **kw):
+        r = self.raw(*args, **kw)
+        error = json.loads(r.stderr)["error"]
+        assert (error["code"], r.returncode) == (code, exit_code), f"{args}: {r.returncode} {error}"
+        assert r.stdout == ""
+        return error
+
+    def login(self):
+        return self.ok("login", self.user, "--homeserver", SERVER, env={"VENA_PASSWORD": self.password})
+
+
+class Mcp:
+    def __init__(self, account, *options):
+        self.p = subprocess.Popen(account.cmd("mcp", *options), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.replies, self.n, self.cond = {}, 0, threading.Condition()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.info = self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                            "clientInfo": {"name": "e2e", "version": "0"}})
+        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def read(self):
+        for line in self.p.stdout:
+            reply = json.loads(line)
+            with self.cond:
+                self.replies[reply["id"]] = reply
+                self.cond.notify_all()
+
+    def write(self, message):
+        self.p.stdin.write(json.dumps(message) + "\n")
+        self.p.stdin.flush()
+
+    def start(self, method, params=None):
+        self.n += 1
+        self.write({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params or {}})
+        return self.n
+
+    def result(self, n, timeout=40):
+        with self.cond:
+            assert self.cond.wait_for(lambda: n in self.replies, timeout), f"no answer to {n}"
+            return self.replies.pop(n)
+
+    def ask(self, method, params=None):
+        return self.result(self.start(method, params))["result"]
+
+    def tool(self, name, **args):
+        return self.start("tools/call", {"name": name, "arguments": args})
+
+    def data(self, n):
+        result = self.result(n)["result"]
+        return result["isError"], json.loads(result["content"][0]["text"])
+
+    def close(self):
+        self.p.stdin.close()
+        return self.p.wait(20)
+
+
+class Screen:
+    """The TUI in a pseudo-terminal, read as the bytes it writes."""
+
+    def __init__(self, account):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.environ.update(TERM="xterm-256color", COLUMNS="100", LINES="30")
+            os.execv(BIN, account.cmd("tui"))
+        import fcntl, struct, termios
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        self.seen = b""
+
+    def until(self, text, timeout=25):
+        end = time.time() + timeout
+        while text.encode() not in self.seen:
+            assert time.time() < end, f"{text!r} never appeared in:\n{self.seen[-3000:]!r}"
+            if select.select([self.fd], [], [], 0.2)[0]:
+                self.seen += os.read(self.fd, 65536)
+
+    def type(self, text):
+        self.seen = b""
+        os.write(self.fd, text.encode())
+
+    def quit(self):
+        self.type("\x03")
+        end = time.time() + 20
+        while time.time() < end:
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try:
+                    self.seen += os.read(self.fd, 65536)
+                except OSError:
+                    pass
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status)
+        raise AssertionError("the TUI did not quit")
+
+
+def new_room(a, b, *options):
+    room = a.ok("create", "--name", f"room {uuid.uuid4().hex[:8]}", "--invite", b.user, *options)["room_id"]
+    b.ok("join", room)
+    return room
+
+
+def bodies(account, room, **kw):
+    return [m["body"] for m in account.ok("messages", room, **kw)["messages"]]
+
+
+def test_errors(a, b, room):
+    a.fails("not_found", 4, "messages", "no such room")
+    a.fails("invalid_args", 2, "send", room)
+    a.fails("already_logged_in", 3, "login", a.user, env={"VENA_PASSWORD": "x"})
+    a.fails("timeout", 7, "wait", "--room", room, "--timeout", "1")
+    a.fails("not_found", 4, "wait", "--room", room, "--after", "$nope", "--timeout", "1")
+    other = Account("other", a.user, "wrong")
+    other.fails("not_logged_in", 3, "rooms")
+    other.fails("forbidden", 5, "login", a.user, "--homeserver", SERVER, env={"VENA_PASSWORD": "wrong"})
+    assert not list(other.home.glob("store-*")), "a failed login left a store behind"
+    assert (a.home.stat().st_mode & 0o777, (a.home / "session.json").stat().st_mode & 0o777) == (0o700, 0o600)
+
+
+def test_conversation(a, b, room):
+    first = a.ok("send", room, "**hello** Bob")
+    assert first["encrypted"], "the room should be encrypted"
+    got = b.ok("messages", room)["messages"][-1]
+    assert (got["body"], got["event_id"], got["type"]) == ("**hello** Bob", first["event_id"], "text")
+    b.ok("send", room, "hi", "--reply-to", first["event_id"])
+    b.ok("react", room, first["event_id"], "👍")
+    a.ok("edit", room, first["event_id"], "hello again")
+    seen = {m["event_id"]: m for m in a.ok("messages", room)["messages"]}
+    root = seen[first["event_id"]]
+    assert (root["body"], root["edited"], root["reactions"], root["own"]) == ("hello again", True, {"👍": 1}, True)
+    assert any(m.get("reply_to") == first["event_id"] and m["body"] == "hi" for m in seen.values())
+    gone = a.ok("send", room, "oops")["event_id"]
+    a.ok("redact", room, gone)
+    assert "oops" not in bodies(b, room)
+    a.ok("send", room, "-", stdin="piped\ntext")
+    a.ok("send", room, "in thread", "--thread", first["event_id"])
+    assert bodies(b, room)[-2:] == ["piped\ntext", "in thread"]
+    assert [m["body"] for m in b.ok("messages", room, "--thread", first["event_id"])["messages"]] == ["hello again", "in thread"]
+    b.fails("forbidden", 5, "edit", room, first["event_id"], "not mine")
+
+
+def test_sending_twice(a, b, room):
+    one = a.ok("send", room, "once", "--txn-id", "fixed-1")
+    two = a.ok("send", room, "once", "--txn-id", "fixed-1")
+    assert one["event_id"] == two["event_id"] and bodies(b, room).count("once") == 1
+
+
+def test_inbox(a, b, room):
+    b.ok("read", room)
+    a.ok("send", room, "ping", "--mention", b.user)
+    found = [r for r in b.ok("inbox")["rooms"] if r["room_id"] == room]
+    assert found and found[0]["messages"][-1]["body"] == "ping" and found[0]["messages"][-1]["mentions_me"], found
+    b.ok("read", room)
+    assert not [r for r in b.ok("inbox")["rooms"] if r["room_id"] == room]
+
+
+def test_wait(a, b, room):
+    last = a.ok("send", room, "before")["event_id"]
+    b.ok("messages", room)
+    a.ok("send", room, "already there")
+    assert b.ok("wait", "--room", room, "--after", last)["message"]["body"] == "already there"
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(b.ok, "wait", "--room", room, "--contains", "LIVE", "--timeout", "30")
+        time.sleep(2)
+        a.ok("send", room, "not this")
+        a.ok("send", room, "this is live")
+        assert waiting.result()["message"]["body"] == "this is live"
+
+
+def test_recovery(a, b, room):
+    """A new device reads old encrypted messages once it has the recovery key. USER1 must not have one yet."""
+    b.ok("send", room, "from before")
+    assert bodies(a, room)[-1] == "from before"
+    key = a.ok("create-recovery")["recovery_key"]
+    a.fails("forbidden", 5, "create-recovery")
+    second = Account("second", a.user, a.password)
+    assert not second.login()["device_verified"]
+    assert second.ok("messages", room)["messages"][-1]["type"] == "undecryptable"
+    second.fails("forbidden", 5, "recover", env={"VENA_RECOVERY_KEY": "wrong"})
+    assert second.ok("recover", stdin=key + "\n")["device_verified"]
+    assert bodies(second, room)[-1] == "from before"
+    second.ok("logout")
+
+
+def test_rooms(a, b, room):
+    """The room somebody spoke in last comes first, also for the next process."""
+    older = new_room(a, b)
+    a.ok("send", older, "one")
+    a.ok("send", room, "two")
+    order = [r["room_id"] for r in a.ok("rooms")["rooms"] if r["room_id"] in (room, older)]
+    assert order == [room, older]
+    a.ok("send", older, "three")
+    assert [r["room_id"] for r in a.ok("rooms")["rooms"]][0] == older
+    name = f"Renamed {uuid.uuid4().hex[:8]}"
+    a.ok("set-room", room, "--name", name, "--topic", "t")
+    assert a.ok("messages", name.lower(), "--limit", "1")["room_id"] == room, "names are matched ignoring case"
+    a.ok("set-room", older, "--name", name)
+    error = a.fails("ambiguous", 2, "messages", name)
+    assert {r["room_id"] for r in error["details"]} == {room, older}
+    a.ok("kick", older, b.user)
+    assert b.user not in [m["user_id"] for m in a.ok("members", older)["members"]]
+
+
+def test_files(a, b, room):
+    data = os.urandom(300_000)
+    (WORK / "a file.bin").write_bytes(data)
+    event = a.ok("send-file", room, str(WORK / "a file.bin"), "--caption", "look")["event_id"]
+    message = b.ok("messages", room)["messages"][-1]
+    assert (message["body"], message["media"]["filename"], message["media"]["size"]) == ("look", "a file.bin", len(data))
+    saved = b.ok("download", room, event)["path"]
+    assert Path(saved).read_bytes() == data
+    b.fails("io", 1, "download", room, event)
+    b.ok("download", room, event, "--overwrite")
+
+
+def test_mcp(a, b, room):
+    m = Mcp(b)
+    assert m.info["protocolVersion"] == "2025-06-18" and m.info["serverInfo"]["name"] == "vena"
+    names = {t["name"] for t in m.ask("tools/list")["tools"]}
+    assert {"inbox", "send", "wait"} <= names and not names & {"login", "logout", "recover", "download"}
+    # A long wait holds up nothing, neither here nor in another process of the same account.
+    waiting = m.tool("wait", room=room, contains="for the agent", timeout=30)
+    failed, sent = m.data(m.tool("send", room=room, body="from the agent"))
+    assert not failed and bodies(a, room)[-1] == "from the agent"
+    assert b.ok("status")["host_pid"] == m.p.pid, "the command line should be served by the running server"
+    many = [m.tool("room", room=room) for _ in range(10)]
+    assert all(m.data(n)[1]["room_id"] == room for n in many)
+    a.ok("send", room, "for the agent")
+    failed, found = m.data(waiting)
+    assert not failed and found["message"]["body"] == "for the agent"
+    failed, error = m.data(m.tool("send", room=room))
+    assert failed and error["error"]["code"] == "invalid_args"
+    m.tool("wait", room=room, timeout=600)
+    started = time.time()
+    assert m.close() == 0 and time.time() - started < 10, "closing should not sit out a wait"
+    assert b.ok("status")["host_pid"] != m.p.pid
+
+
+def test_mcp_limits(a, b, room):
+    (WORK / "share").mkdir(exist_ok=True)
+    (WORK / "secret").write_text("x")
+    hidden = b.ok("create", "--name", "hidden")["room_id"]
+    m = Mcp(b, "--room", room, "--files", str(WORK / "share"))
+    assert m.data(m.tool("messages", room=hidden))[1]["error"]["code"] == "denied"
+    assert [r["room_id"] for r in m.data(m.tool("rooms"))[1]["rooms"]] == [room]
+    assert m.data(m.tool("send_file", room=room, path=str(WORK / "secret")))[1]["error"]["code"] == "denied"
+    m.close()
+    m = Mcp(b, "--read-only")
+    assert "send" not in {t["name"] for t in m.ask("tools/list")["tools"]}
+    assert "error" in m.result(m.tool("send", room=room, body="no"))
+    m.close()
+
+
+def test_many_processes(a, b, room):
+    """Whoever hosts the account comes and goes; nothing is lost or doubled."""
+    texts = [f"n{i}" for i in range(12)]
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda t: a.ok("send", room, t), texts))
+    assert sorted(b for b in bodies(b, room) if b in texts) == sorted(texts)
+
+
+def test_killed_host(a, b, room):
+    m = Mcp(a)
+    m.data(m.tool("status"))
+    m.p.kill()
+    m.p.wait()
+    a.ok("send", room, "after the crash")
+    assert bodies(b, room)[-1] == "after the crash"
+
+
+def test_listen(a, b, room):
+    p = subprocess.Popen(b.cmd("listen", "--room", room), stdout=subprocess.PIPE, text=True)
+    try:
+        time.sleep(3)
+        event = a.ok("send", room, "streamed")["event_id"]
+        a.ok("react", room, event, "🎉")
+        found = {}
+        while len(found) < 2:
+            line = json.loads(p.stdout.readline())
+            assert line.get("room_id", room) == room
+            if line["type"] in ("message", "reaction"):
+                found[line["type"]] = line
+        assert found["message"]["message"]["body"] == "streamed" and found["reaction"]["key"] == "🎉"
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_tui(a, b, room):
+    name = b.ok("room", room)["name"]
+    a.ok("send", room, "seen in the terminal")
+    s = Screen(b)
+    s.until(name.split()[1])
+    # Newest activity is on top, so the room is the first entry.
+    s.type("\r")
+    s.until("seen in the terminal")
+    s.type("typed by hand\r")
+    s.until("typed by hand")
+    got = a.ok("wait", "--room", room, "--contains", "typed by hand", "--after", a.ok("messages", room, "--limit", "20")["messages"][0]["event_id"])
+    assert got["message"]["sender"] == b.user
+    a.ok("send", room, "arrives live")
+    s.until("arrives live")
+    assert s.quit() == 0
+    assert b"\x1b[?1049l" in s.seen, "the terminal was not restored"
+
+
+def main():
+    # Everyone below may be run on its own, so several groups can run at once with their own accounts.
+    a, b = Account("a", U1, P1), Account("b", U2, P2)
+    with ThreadPoolExecutor() as pool:
+        for account, status in zip((a, b), pool.map(Account.login, (a, b))):
+            assert status["user_id"] == account.user and status["synced"], status
+    wanted = sys.argv[6:]
+    tests = [(n[5:], f) for n, f in globals().items() if n.startswith("test_") and (not wanted or n[5:] in wanted)]
+    failed = 0
+    # Each test has a room of its own, but the tests share two accounts and look at who hosts them.
+    for name, test in tests:
+        started = time.time()
+        try:
+            test(a, b, new_room(a, b))
+            print(f"ok    {name}  {time.time() - started:.1f}s", flush=True)
+        except Exception as e:
+            failed += 1
+            print(f"FAIL  {name}  line {e.__traceback__.tb_next.tb_lineno}: {type(e).__name__}: {e}", flush=True)
+    for account in (a, b):
+        account.ok("logout")
+        assert not list(account.home.glob("store-*")) and not (account.home / "session.json").exists()
+    print(f"{len(tests) - failed} of {len(tests)} passed; logged out cleanly")
+    sys.exit(failed > 0)
+
+
+main()

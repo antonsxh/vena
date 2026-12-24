@@ -1,0 +1,140 @@
+namespace vena
+
+priv fn chat() -> Chat { Chat.new(Now { ms: 0, zone_s: 0 }) }
+
+/// Everything asked for since the last look.
+priv fn asked(mut c: Chat) -> Vec<str> {
+    let all = std.mem.take(mut c.outbox)
+    [r.op.clone() for r in all]
+}
+
+priv fn reply(mut c: Chat, op: str, room: str, data: str) {
+    c.on_event_json("{\"type\":\"reply\",\"tag\":{\"op\":\"$op\",\"room\":\"$room\"},\"reply\":{\"ok\":true,\"data\":$data}}")
+}
+
+const ROOMS: str = r#"{"rooms":[{"room_id":"!a","name":"Alpha","unread":2,"state":"joined"},{"room_id":"!b","name":"Beta","unread":0,"state":"joined"}]}"#
+
+priv fn message(id: str, body: str) -> str {
+    "{\"event_id\":\"$id\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"$body\"}"
+}
+
+priv fn opened() -> Chat {
+    let c = chat()
+    reply(mut c, "rooms", "", ROOMS)
+    c.open_room(0)
+    reply(mut c, "messages", "!a", "{\"messages\":[${message("$1", "one")}],\"before\":null}")
+    let _ = asked(mut c)
+    c
+}
+
+priv fn screen(mut c: Chat, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => draw(mut c, mut v) }
+    app.text()
+}
+
+test "opening a room loads it, and showing it marks it read" {
+    let c = chat()
+    assert asked(mut c) == ["status", "rooms"]
+    reply(mut c, "rooms", "", ROOMS)
+    c.open_room(0)
+    assert asked(mut c) == ["messages"]
+    reply(mut c, "messages", "!a", "{\"messages\":[${message("$1", "one")}]}")
+    assert asked(mut c) == ["read"]
+    assert c.rooms[0].unread == 0
+}
+
+test "a late answer does not land in another room" {
+    let c = opened()
+    c.open_room(1)
+    reply(mut c, "messages", "!a", "{\"messages\":[${message("$9", "wrong")}]}")
+    assert c.messages.is_empty()
+}
+
+test "live messages are appended once" {
+    let c = opened()
+    let event = "{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$2", "two")}}"
+    c.on_event_json(event)
+    c.on_event_json(event)
+    assert c.messages.len() == 2
+}
+
+test "messages elsewhere only refresh the list, one request at a time" {
+    let c = opened()
+    let event = "{\"type\":\"message\",\"room_id\":\"!b\",\"message\":${message("$2", "two")}}"
+    c.on_event_json(event)
+    c.on_event_json(event)
+    c.on_event_json(event)
+    assert c.messages.len() == 1
+    assert asked(mut c) == ["rooms"]
+    reply(mut c, "rooms", "", ROOMS)
+    assert asked(mut c) == ["rooms"]
+}
+
+test "typing and Enter send to the open room" {
+    let c = opened()
+    let _ = c.input.insert("hi \"you\"")
+    c.submit_input()
+    assert c.outbox.len() == 1 && c.outbox[0].op == "send"
+    assert text_at(cursor(c.outbox[0].args), "body") == "hi \"you\""
+    assert c.input.is_empty()
+}
+
+test "commands act on the open room and mistakes stay in the input" {
+    let c = opened()
+    let _ = c.input.insert("/react 👍")
+    c.submit_input()
+    assert text_at(cursor(c.outbox[0].args), "event") == "$1"
+    let _ = asked(mut c)
+    let _ = c.input.insert("//not a command")
+    c.submit_input()
+    assert text_at(cursor(c.outbox[0].args), "body") == "/not a command"
+    let _ = asked(mut c)
+    let _ = c.input.insert("/nonsense")
+    c.submit_input()
+    assert c.failed && c.outbox.is_empty()
+}
+
+test "the screen shows rooms, messages and the input" {
+    let c = opened()
+    let text = screen(mut c, 90, 20)
+    assert text.contains("Alpha") && text.contains("Beta")
+    assert text.contains("one") && text.contains("@a:hs")
+    assert text.contains("│Message, or /help")
+}
+
+test "a narrow or tiny terminal still draws" {
+    let c = opened()
+    let narrow = screen(mut c, 40, 12)
+    assert narrow.contains("one") && !narrow.contains("Beta")
+    let _ = screen(mut c, 3, 2)
+    let _ = screen(mut c, 1, 1)
+    let _ = screen(mut c, 71, 4)
+}
+
+test "long text wraps and keeps every word" {
+    let lines = wrap("the quick brown fox\n\njumps", 9)
+    for line in lines { assert line.str_width() <= 9 }
+    assert std.text.join(lines, " ").contains("jumps") && lines.contains("")
+    assert wrap("abcdefghij", 4).len() == 3
+    assert wrap("日本語", 1).len() >= 3
+}
+
+test "the window follows the end and stops at the start" {
+    assert window_start(5, 10, 3) == 0
+    assert window_start(50, 10, 0) == 40
+    assert window_start(50, 10, 5) == 35
+    assert window_start(50, 10, 500) == 0
+}
+
+test "scrolling to the top asks for older messages once" {
+    let c = opened()
+    c.before = "t1"
+    c.messages = [message("$i", "line") for i in 0..40]
+    c.scroll = 1000
+    let _ = screen(mut c, 90, 10)
+    let _ = screen(mut c, 90, 10)
+    assert asked(mut c) == ["messages"]
+    reply(mut c, "older", "!a", "{\"messages\":[${message("$$old", "older")}],\"before\":null}")
+    assert c.messages.len() == 41 && c.messages[0].contains("older")
+}

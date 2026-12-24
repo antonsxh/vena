@@ -1,0 +1,318 @@
+/// The operations, once. The command line, its help, `schema` and the MCP tools are all read
+/// from this table, so they cannot disagree about a name or an argument.
+namespace vena
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Number, Flag, List }
+
+/// What running an operation does to the world, which is what an agent has to be careful about.
+@derive(Copy, Eq)
+pub enum Effect { Read, Write, Destroy }
+
+pub struct Param {
+    pub name: str
+    pub kind: Kind
+    pub help: str
+    pub required: bool = false
+    /// Taken from the command line by position, in the order of the table.
+    pub positional: bool = false
+    pub choices: Vec<str> = []
+}
+
+pub struct Op {
+    pub name: str
+    pub help: str
+    pub effect: Effect
+    pub params: Vec<Param>
+    /// Whether agents get it as an MCP tool. Logging in and out stays with the person.
+    pub tool: bool = true
+    /// Whether repeating it changes nothing more.
+    pub idempotent: bool = false
+}
+
+priv fn arg(name: str, help: str) -> Param {
+    Param { name: name.clone(), kind: .Text, help: help.clone(), required: true, positional: true }
+}
+
+priv fn opt(name: str, kind: Kind, help: str) -> Param {
+    Param { name: name.clone(), kind, help: help.clone() }
+}
+
+priv fn room_arg() -> Param {
+    arg("room", "Room ID, #alias, exact room name, or @user for the direct chat with them")
+}
+
+priv fn event_arg() -> Param {
+    arg("event", "Event ID of the message, starting with $")
+}
+
+priv fn format_opt() -> Param {
+    Param { name: "format", kind: .Text, help: "How the body is written; markdown by default", choices: ["markdown", "plain"] }
+}
+
+priv fn limit_opt(what: str) -> Param {
+    opt("limit", .Number, "Most $what to return (1-200)")
+}
+
+pub fn ops() -> Vec<Op> {
+    [
+        Op {
+            name: "status"
+            help: "Show the account, whether it is synced, and the state of encryption."
+            effect: .Read
+            params: []
+        },
+        Op {
+            name: "inbox"
+            help: "List unread messages by room, plus invitations. The best first call: it answers what needs attention. Reading does not mark anything as read."
+            effect: .Read
+            params: [
+                opt("mentions", .Flag, "Only rooms where you were mentioned"),
+                limit_opt("messages per room"),
+            ]
+        },
+        Op {
+            name: "rooms"
+            help: "List joined rooms and invitations, unread first."
+            effect: .Read
+            params: [
+                opt("filter", .Text, "Text to find in the name, alias or topic"),
+                opt("unread", .Flag, "Only rooms with something unread"),
+                opt("invites", .Flag, "Only invitations"),
+                limit_opt("rooms"),
+            ]
+        },
+        Op {
+            name: "room"
+            help: "Describe one room and what you may do in it."
+            effect: .Read
+            params: [room_arg()]
+        },
+        Op {
+            name: "members"
+            help: "List the members of a room."
+            effect: .Read
+            params: [
+                room_arg(),
+                opt("filter", .Text, "Text to find in the user ID or name"),
+                limit_opt("members"),
+            ]
+        },
+        Op {
+            name: "messages"
+            help: "Read the latest messages of a room, oldest first, with edits and reactions applied. Pass the returned `before` to page back."
+            effect: .Read
+            params: [
+                room_arg(),
+                limit_opt("messages"),
+                opt("before", .Text, "The `before` token of an earlier answer, for the messages preceding it"),
+                opt("thread", .Text, "Event ID of a thread's first message, to read only that thread"),
+            ]
+        },
+        Op {
+            name: "event"
+            help: "Show one event, also as raw Matrix JSON."
+            effect: .Read
+            params: [room_arg(), event_arg()]
+        },
+        Op {
+            name: "wait"
+            help: "Block until someone else sends a matching message, then return it. To miss nothing between two calls, pass the newest event ID you have seen as `after`. Fails with code `timeout` when nothing comes."
+            effect: .Read
+            params: [
+                opt("room", .Text, "Only this room: ID, #alias, exact name or @user"),
+                opt("after", .Text, "Event ID; messages that already followed it count too (needs `room`)"),
+                opt("sender", .Text, "Only from this user ID"),
+                opt("contains", .Text, "Only messages containing this text, ignoring case"),
+                opt("thread", .Text, "Only this thread, by the event ID of its first message"),
+                opt("mention", .Flag, "Only messages that mention you"),
+                opt("timeout", .Number, "Seconds to wait (1-3600, default 45)"),
+            ]
+        },
+        Op {
+            name: "send"
+            help: "Send a message to a room. Encrypted automatically where the room is."
+            effect: .Write
+            params: [
+                room_arg(),
+                arg("body", "The text to send"),
+                format_opt(),
+                opt("reply_to", .Text, "Event ID to reply to"),
+                opt("thread", .Text, "Event ID of the thread's first message, to answer in that thread"),
+                opt("mention", .List, "User ID to notify"),
+                opt("notice", .Flag, "Mark it as an automated message, which other bots ignore"),
+                opt("txn_id", .Text, "Your own unique ID for this message: sending twice with the same one delivers once"),
+            ]
+        },
+        Op {
+            name: "edit"
+            help: "Replace the text of a message you sent."
+            effect: .Write
+            params: [room_arg(), event_arg(), arg("body", "The new text"), format_opt()]
+        },
+        Op {
+            name: "react"
+            help: "React to a message with an emoji."
+            effect: .Write
+            params: [room_arg(), event_arg(), arg("key", "The emoji")]
+        },
+        Op {
+            name: "redact"
+            help: "Delete a message or reaction for everyone. Cannot be undone."
+            effect: .Destroy
+            idempotent: true
+            params: [room_arg(), event_arg(), opt("reason", .Text, "Why, visible to the room")]
+        },
+        Op {
+            name: "read"
+            help: "Mark a room as read, up to an event or completely."
+            effect: .Write
+            idempotent: true
+            params: [
+                room_arg(),
+                opt("event", .Text, "Mark as read up to this event ID instead of the newest"),
+                opt("private", .Flag, "Do not let others see that you read it"),
+            ]
+        },
+        Op {
+            name: "typing"
+            help: "Show that you are typing, for a few seconds."
+            effect: .Write
+            idempotent: true
+            params: [room_arg(), opt("stop", .Flag, "Stop showing it")]
+        },
+        Op {
+            name: "send_file"
+            help: "Upload a local file to a room."
+            effect: .Write
+            params: [
+                room_arg(),
+                arg("path", "The file to send"),
+                opt("caption", .Text, "Text to show with it"),
+                opt("reply_to", .Text, "Event ID to reply to"),
+                opt("thread", .Text, "Event ID of the thread's first message"),
+                opt("mention", .List, "User ID to notify"),
+            ]
+        },
+        Op {
+            name: "download"
+            help: "Save the file attached to a message, and return its path."
+            effect: .Write
+            params: [
+                room_arg(),
+                event_arg(),
+                opt("path", .Text, "File or folder to save to"),
+                opt("overwrite", .Flag, "Replace an existing file"),
+            ]
+        },
+        Op {
+            name: "create"
+            help: "Create a room, private and encrypted unless told otherwise. With `direct` and one user it returns the existing direct chat if there is one."
+            effect: .Write
+            params: [
+                opt("name", .Text, "Name of the room"),
+                opt("topic", .Text, "What it is about"),
+                opt("invite", .List, "User ID to invite"),
+                opt("direct", .Flag, "A direct chat"),
+                opt("public", .Flag, "Anyone may join; not encrypted"),
+                opt("unencrypted", .Flag, "Do not encrypt a private room"),
+            ]
+        },
+        Op {
+            name: "join"
+            help: "Join a room or accept an invitation."
+            effect: .Write
+            idempotent: true
+            params: [room_arg()]
+        },
+        Op {
+            name: "leave"
+            help: "Leave a room or decline an invitation. A private room needs a new invitation to return."
+            effect: .Destroy
+            params: [room_arg()]
+        },
+        Op {
+            name: "invite"
+            help: "Invite a user to a room."
+            effect: .Write
+            params: [room_arg(), arg("user", "User ID, like @name:server")]
+        },
+        Op {
+            name: "kick"
+            help: "Remove a user from a room."
+            effect: .Destroy
+            params: [room_arg(), arg("user", "User ID, like @name:server"), opt("reason", .Text, "Why, visible to the room")]
+        },
+        Op {
+            name: "set_room"
+            help: "Change the name or topic of a room."
+            effect: .Write
+            idempotent: true
+            params: [room_arg(), opt("name", .Text, "New name"), opt("topic", .Text, "New topic; empty clears it")]
+        },
+        Op {
+            name: "login"
+            help: "Log in. The password comes from VENA_PASSWORD or standard input, never from the command line."
+            effect: .Write
+            tool: false
+            params: [
+                Param { name: "user", kind: .Text, help: "Full user ID like @name:server, or the name alone with --homeserver", positional: true },
+                opt("homeserver", .Text, "Server name or URL, when it differs from the user ID's"),
+                opt("sso", .Flag, "Log in through a browser on this computer"),
+                opt("device_name", .Text, "Name of this device in your session list"),
+            ]
+        },
+        Op {
+            name: "recover"
+            help: "Unlock encrypted history and verify this device with the recovery key, read from VENA_RECOVERY_KEY or standard input."
+            effect: .Write
+            tool: false
+            params: []
+        },
+        Op {
+            name: "create_recovery"
+            help: "Create the account's recovery key and back up the message keys, for accounts that have none. The key is shown only this once."
+            effect: .Write
+            tool: false
+            params: []
+        },
+        Op {
+            name: "logout"
+            help: "Log out and delete the local keys. Encrypted messages without a key backup become unreadable."
+            effect: .Destroy
+            tool: false
+            params: [opt("local", .Flag, "Only delete what is stored here, for a session the server already ended")]
+        },
+    ]
+}
+
+pub fn find_op(name: str) -> Option<Op> {
+    // `send-file` on the command line is `send_file` in the table.
+    let wanted = name.replace("-", "_")
+    for op in ops() {
+        if op.name == wanted { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// JSON Schema of an operation's arguments.
+pub fn Op.schema(op: Op) -> str {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for p in op.params {
+        let kind = match p.kind {
+            .Text => "\"type\":\"string\"",
+            .Number => "\"type\":\"integer\",\"minimum\":1",
+            .Flag => "\"type\":\"boolean\"",
+            .List => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
+        }
+        let choices = if p.choices.is_empty() { "" } else {
+            let quoted = [quote(c) for c in p.choices]
+            ",\"enum\":[${std.text.join(quoted, ",")}]"
+        }
+        props.push("${quote(p.name)}:{$kind$choices,\"description\":${quote(p.help)}}")
+        if p.required { required.push(quote(p.name)) }
+    }
+    let needs = if required.is_empty() { "" } else { ",\"required\":[${std.text.join(required, ",")}]" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$needs,\"additionalProperties\":false}"
+}

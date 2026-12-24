@@ -1,0 +1,121 @@
+/// Answers as people read them. Everything here may contain text written by strangers, so every
+/// line passes `safe`, which keeps escape sequences away from the terminal.
+namespace vena
+
+pub fn safe(s: str) -> str {
+    if terminal.has_term_hazard(s) { terminal.sanitize(s) } else { s.clone() }
+}
+
+/// One line, for names and list entries.
+pub fn one_line(s: str) -> str { safe(s.replace("\n", " ")) }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `14:05`, or `2026-12-24 14:05` when it is not from the day of `now_ms`.
+pub fn when(ms: u64, now_ms: u64, zone_s: i64) -> str {
+    let local = ms.to_i64() / 1000 + zone_s
+    let today = now_ms.to_i64() / 1000 + zone_s
+    let clock = "${two(local % 86400 / 3600)}:${two(local % 3600 / 60)}"
+    if local / 86400 == today / 86400 { return clock }
+    "${std.time.format_date(std.time.civil_from_days(local / 86400))} $clock"
+}
+
+@derive(Copy)
+pub struct Now { pub ms: u64, pub zone_s: i64 }
+
+pub fn now() -> Now needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let zone = std.sys.Clock.zone_offset(t) ?? 0
+    Now { ms: (t.ns / 1_000_000).to_u64(), zone_s: zone }
+}
+
+/// What a message says, with files and unreadable messages described.
+pub fn body_of(m: std.json.Cursor) -> str {
+    let kind = text_at(m, "type")
+    if kind == "undecryptable" { return "[cannot be decrypted yet]" }
+    let body = text_at(m, "body")
+    let media = m.get_field("media") ?? .None
+    if media is .Some(file) {
+        let name = text_at(file, "filename")
+        return if body == name || body.is_empty() { "[$kind: $name]" } else { "[$kind: $name] $body" }
+    }
+    if kind == "emote" { "* $body" } else { body }
+}
+
+pub fn message_line(m: std.json.Cursor, n: Now) -> str {
+    let marks = ""
+    if flag_at(m, "edited") { marks.push(" (edited)") }
+    if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
+    if !text_at(m, "thread").is_empty() { marks.push(" (thread)") }
+    let reactions = raw_at(m, "reactions")
+    if reactions != "null" {
+        let fields = cursor(reactions)
+        while (fields.next_field() ?? .None) is .Some(f) {
+            let count = f.value.as_u64() ?? 0
+            marks.push(" ${f.key_str() ?? "?"}$count")
+        }
+    }
+    let head = "${when(number_at(m, "ts"), n.ms, n.zone_s)}  ${text_at(m, "sender")}"
+    safe("$head  ${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
+}
+
+pub fn room_line(r: std.json.Cursor) -> str {
+    let marks = ""
+    if text_at(r, "state") == "invited" { marks.push("  [invitation]") }
+    let unread = number_at(r, "unread")
+    if unread > 0 { marks.push("  $unread unread") }
+    let mentions = number_at(r, "mentions")
+    if mentions > 0 { marks.push(", $mentions mentions") }
+    if !flag_at(r, "encrypted") { marks.push("  not encrypted") }
+    "${one_line(text_at(r, "name"))}$marks\n    ${one_line(text_at(r, "room_id"))}\n"
+}
+
+/// The answer of `op` for a terminal.
+pub fn describe(op: str, data: str, n: Now) -> str {
+    let c = cursor(data)
+    let out = ""
+    if op == "rooms" {
+        for r in list_at(c, "rooms") { out.push(room_line(cursor(r))) }
+        if out.is_empty() { return "No rooms.\n" }
+        return out
+    }
+    if op == "messages" {
+        for m in list_at(c, "messages") { out.push(message_line(cursor(m), n)) }
+        let before = text_at(c, "before")
+        if !before.is_empty() { out.push("Older: --before ${one_line(before)}\n") }
+        return if out.is_empty() { "No messages.\n" } else { out }
+    }
+    if op == "wait" {
+        return "${one_line(text_at(c, "room_name"))}\n${message_line(cursor(raw_at(c, "message")), n)}"
+    }
+    if op == "inbox" {
+        for r in list_at(c, "invites") {
+            out.push("Invitation: ${one_line(text_at(cursor(r), "name"))}  ${one_line(text_at(cursor(r), "room_id"))}\n")
+        }
+        for r in list_at(c, "rooms") {
+            let room = cursor(r)
+            out.push("${one_line(text_at(room, "name"))}  ${number_at(room, "unread")} unread\n")
+            for m in list_at(room, "messages") { out.push("  ${message_line(cursor(m), n)}") }
+        }
+        return if out.is_empty() { "Nothing unread.\n" } else { out }
+    }
+    if op == "members" {
+        for m in list_at(c, "members") {
+            let who = cursor(m)
+            out.push(one_line("${text_at(who, "user_id")}  ${text_at(who, "name")}  ${text_at(who, "role")}  ${text_at(who, "membership")}"))
+            out.push("\n")
+        }
+        return out
+    }
+    // Everything else is a small record: one field a line.
+    let fields = c
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let kind = f.value.kind() ?? .Null
+        if kind == .Null { continue }
+        let raw = raw_text(f.value)
+        let shown = if kind == .Str { f.value.as_str() ?? raw } else { raw }
+        out.push(one_line("${f.key_str() ?? "?"}: $shown"))
+        out.push("\n")
+    }
+    out
+}

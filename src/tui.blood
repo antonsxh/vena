@@ -1,0 +1,534 @@
+/// The terminal client. `Chat` is the whole state and changes only through `on_reply`,
+/// `on_event_json` and `on_key`; what they want done is left in `outbox`, so that all of it can be
+/// tested without a terminal or a homeserver.
+namespace vena
+
+const ROOMS_WIDTH: u16 = 30
+const HISTORY: u64 = 80
+
+@derive(std.Eq)
+pub enum Msg {
+    /// JSON from the bridge: a live event or the outcome of a request.
+    Bridge { json: str }
+    Open { at: u64 }
+}
+
+pub struct RoomRow {
+    pub id: str
+    pub name: str
+    pub unread: u64
+    pub mentions: u64
+    pub invited: bool
+}
+
+/// An operation to submit. `tag` is JSON and comes back with the outcome.
+pub struct Request { pub tag: str, pub op: str, pub args: str }
+
+pub struct Chat {
+    pub me: str = ""
+    pub rooms: Vec<RoomRow> = []
+    pub selected: u64 = 0
+    /// The room whose messages are shown.
+    pub open: str = ""
+    pub title: str = ""
+    /// Messages as JSON, oldest first.
+    pub messages: Vec<str> = []
+    pub before: str = ""
+    /// Lines scrolled up from the newest.
+    pub scroll: u64 = 0
+    pub loading_older: bool = false
+    pub input: tui.TextInputState
+    pub status: str = "Syncing. The first time this can take a few minutes."
+    pub failed: bool = false
+    pub outbox: Vec<Request> = []
+    pub now: Now
+    /// Set while the room list is on its way, and when it has to be fetched once more.
+    pub listing: bool = false
+    pub list_again: bool = false
+}
+
+pub fn Chat.new(now: Now) -> Chat {
+    let c = Chat { input: tui.TextInputState.single_line(), now }
+    c.ask("status", "", "{}")
+    c.list_rooms()
+    c
+}
+
+/// `room` is where the request belongs, so that a late answer cannot land in another room.
+priv fn Chat.ask(mut c: Chat, op: str, room: str, args: str) {
+    c.outbox.push(Request { tag: "{\"op\":${quote(op)},\"room\":${quote(room)}}", op: op.clone(), args: args.clone() })
+}
+
+priv fn Chat.list_rooms(mut c: Chat) {
+    if c.listing {
+        c.list_again = true
+        return
+    }
+    c.listing = true
+    c.ask("rooms", "", "{\"limit\":200}")
+}
+
+priv fn room_args(room: str, more: str = "") -> str { "{\"room\":${quote(room)}$more}" }
+
+priv fn Chat.say(mut c: Chat, text: str) {
+    c.status = one_line(text)
+    c.failed = false
+}
+
+priv fn Chat.warn(mut c: Chat, text: str) {
+    c.status = one_line(text)
+    c.failed = true
+}
+
+pub fn Chat.open_room(mut c: Chat, at: u64) {
+    if at >= c.rooms.len() { return }
+    c.selected = at
+    let id = c.rooms[at].id.clone()
+    if c.rooms[at].invited {
+        c.say("Joining ${c.rooms[at].name}")
+        c.ask("join", id, room_args(id))
+        return
+    }
+    if id != c.open {
+        c.messages = []
+        c.before = ""
+        c.scroll = 0
+        c.loading_older = false
+    }
+    c.title = c.rooms[at].name.clone()
+    c.open = id.clone()
+    c.say("Loading")
+    c.ask("messages", id, room_args(id, ",\"limit\":$HISTORY"))
+}
+
+priv fn Chat.load_older(mut c: Chat) {
+    if c.before.is_empty() || c.loading_older { return }
+    c.loading_older = true
+    c.outbox.push(Request {
+        tag: "{\"op\":\"older\",\"room\":${quote(c.open)}}"
+        op: "messages"
+        args: room_args(c.open, ",\"limit\":$HISTORY,\"before\":${quote(c.before)}")
+    })
+}
+
+priv fn Chat.reload(mut c: Chat) {
+    if !c.open.is_empty() { c.ask("messages", c.open.clone(), room_args(c.open, ",\"limit\":$HISTORY")) }
+}
+
+/// What the person is looking at counts as read.
+priv fn Chat.mark_read(mut c: Chat) {
+    if c.open.is_empty() || c.scroll > 0 { return }
+    for r in mut c.rooms {
+        if r.id == c.open {
+            r.unread = 0
+            r.mentions = 0
+        }
+    }
+    c.ask("read", c.open.clone(), room_args(c.open))
+}
+
+priv fn Chat.set_rooms(mut c: Chat, data: std.json.Cursor) {
+    let keep = if c.selected < c.rooms.len() { c.rooms[c.selected].id.clone() } else { c.open.clone() }
+    let rows: Vec<RoomRow> = []
+    for text in list_at(data, "rooms") {
+        let r = cursor(text)
+        if flag_at(r, "space") { continue }
+        let id = text_at(r, "room_id")
+        let seen = id == c.open && c.scroll == 0
+        rows.push(RoomRow {
+            name: one_line(text_at(r, "name"))
+            unread: if seen { 0 } else { number_at(r, "unread") }
+            mentions: if seen { 0 } else { number_at(r, "mentions") }
+            invited: text_at(r, "state") == "invited"
+            id
+        })
+    }
+    c.rooms = rows
+    c.selected = 0
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].id == keep { c.selected = i }
+    }
+    if c.status.starts_with("Syncing") { c.say(if c.rooms.is_empty() { "No rooms yet: /join #room:server" } else { "Up and Down choose a room, Enter opens it" }) }
+}
+
+pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
+    let op = text_at(tag, "op")
+    let room = text_at(tag, "room")
+    if op == "rooms" {
+        c.listing = false
+        if c.list_again {
+            c.list_again = false
+            c.list_rooms()
+        }
+    }
+    if op == "older" { c.loading_older = false }
+    if !reply.ok {
+        // Reading receipts are a courtesy; failing to send one is not worth a warning.
+        if op != "read" { c.warn(reply.message()) }
+        return
+    }
+    let data = cursor(reply.data)
+    if op == "status" {
+        c.me = text_at(data, "user_id")
+        if !flag_at(data, "logged_in") { c.warn("Not logged in. Leave with Ctrl-C and run: vena login @name:server") }
+    } else if op == "rooms" {
+        c.set_rooms(data)
+    } else if op == "messages" && room == c.open {
+        c.messages = list_at(data, "messages")
+        c.before = text_at(data, "before")
+        if !c.failed { c.say("") }
+        c.mark_read()
+    } else if op == "older" && room == c.open {
+        let all = list_at(data, "messages")
+        for m in c.messages { all.push(m.clone()) }
+        c.messages = all
+        c.before = text_at(data, "before")
+    } else if op == "send" || op == "send_file" {
+        c.say("")
+    } else if op == "join" || op == "leave" || op == "create" {
+        c.say("")
+        if op == "leave" && room == c.open {
+            c.open = ""
+            c.title = ""
+            c.messages = []
+        }
+        c.list_rooms()
+    } else if op != "read" {
+        c.say("Done")
+    }
+}
+
+pub fn Chat.on_event_json(mut c: Chat, json: str) {
+    let e = cursor(json)
+    let kind = text_at(e, "type")
+    if kind == "reply" {
+        c.on_reply(cursor(raw_at(e, "tag")), Reply.parse(raw_at(e, "reply")))
+        return
+    }
+    if kind == "sync_error" {
+        c.warn("Offline: ${text_at(cursor(raw_at(e, "error")), "message")}")
+        return
+    }
+    if c.failed && c.status.starts_with("Offline") { c.say("") }
+    let here = text_at(e, "room_id") == c.open && !c.open.is_empty()
+    if here && kind == "message" {
+        let m = raw_at(e, "message")
+        let id = text_at(cursor(m), "event_id")
+        for old in c.messages {
+            if text_at(cursor(old), "event_id") == id { return }
+        }
+        c.messages.push(m)
+        c.mark_read()
+    } else if here || (kind == "gap" && text_at(e, "room_id").is_empty()) {
+        // Edits, reactions, deletions and gaps change what is already shown.
+        c.reload()
+    }
+    c.list_rooms()
+}
+
+/// The newest message that is mine, or that is not.
+priv fn Chat.newest(c: Chat, own: bool) -> str {
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = cursor(c.messages[i])
+        if flag_at(m, "own") == own { return text_at(m, "event_id") }
+    }
+    ""
+}
+
+const COMMANDS: str = "/join ROOM  /dm @USER  /invite @USER  /leave  /react EMOJI  /edit TEXT  /delete  /file PATH"
+
+priv fn Chat.command(mut c: Chat, line: str) {
+    let space = line.find(" ") ?? line.len()
+    let name = line[0..space].clone()
+    let rest = line[space..line.len()].trim()
+    let room = c.open.clone()
+    if name == "/join" && !rest.is_empty() { c.ask("join", rest, room_args(rest))
+    } else if name == "/dm" && !rest.is_empty() { c.ask("create", "", "{\"direct\":true,\"invite\":[${quote(rest)}]}")
+    } else if name == "/help" { c.say(COMMANDS)
+        return
+    } else if room.is_empty() { c.warn("Open a room first, or: /join ROOM  /dm @USER")
+        return
+    } else if name == "/invite" && !rest.is_empty() { c.ask("invite", room, room_args(room, ",\"user\":${quote(rest)}"))
+    } else if name == "/leave" && rest.is_empty() { c.ask("leave", room, room_args(room))
+    } else if name == "/file" && !rest.is_empty() { c.ask("send_file", room, room_args(room, ",\"path\":${quote(rest)}"))
+    } else if name == "/react" && !rest.is_empty() && !c.newest(false).is_empty() {
+        c.ask("react", room, room_args(room, ",\"event\":${quote(c.newest(false))},\"key\":${quote(rest)}"))
+    } else if name == "/edit" && !rest.is_empty() && !c.newest(true).is_empty() {
+        c.ask("edit", room, room_args(room, ",\"event\":${quote(c.newest(true))},\"body\":${quote(rest)}"))
+    } else if name == "/delete" && rest.is_empty() && !c.newest(true).is_empty() {
+        c.ask("redact", room, room_args(room, ",\"event\":${quote(c.newest(true))}"))
+    } else {
+        c.warn(COMMANDS)
+        return
+    }
+    c.say("Working")
+}
+
+pub fn Chat.submit_input(mut c: Chat) {
+    let text = c.input.text().trim()
+    if text.is_empty() {
+        c.open_room(c.selected)
+        return
+    }
+    // Two slashes send a message that starts with one.
+    if text.starts_with("/") && !text.starts_with("//") {
+        c.command(text)
+    } else if c.open.is_empty() {
+        c.warn("Open a room first: Up, Down, Enter with nothing typed")
+        return
+    } else {
+        let body = if text.starts_with("//") { text[1..text.len()].clone() } else { text }
+        c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}"))
+        c.scroll = 0
+        c.say("Sending")
+    }
+    c.input.clear()
+}
+
+pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if ev is terminal.Event.Paste { span } {
+        let text = std.text.from_utf8_slice(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? ""
+        let _ = c.input.paste(text)
+        return .Redraw
+    }
+    if ev is terminal.Event.Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            c.scroll_by(3)
+            return .Redraw
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            c.scroll_down(3)
+            return .Redraw
+        }
+        return .None
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    // The runtime ends the program on Ctrl-C when nobody else takes it.
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
+    if code == terminal.KEY_UP {
+        if c.selected > 0 { c.selected -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        if c.selected + 1 < c.rooms.len() { c.selected += 1 }
+    } else if code == terminal.KEY_PAGE_UP {
+        c.scroll_by(10)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        c.scroll_down(10)
+    } else {
+        match c.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => c.submit_input(),
+            .Cancel => c.input.clear(),
+            .Changed | .None => {},
+        }
+    }
+    .Redraw
+}
+
+priv fn Chat.scroll_by(mut c: Chat, lines: u64) { c.scroll += lines }
+
+priv fn Chat.scroll_down(mut c: Chat, lines: u64) {
+    if c.scroll == 0 { return }
+    c.scroll = if c.scroll > lines { c.scroll - lines } else { 0 }
+    if c.scroll == 0 { c.mark_read() }
+}
+
+@derive(Copy, Eq)
+pub enum Look { Sender, Me, Body, Quiet }
+
+pub struct Row { pub text: str, pub look: Look }
+
+/// `text` in lines of at most `width` cells.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.is_empty() {
+            out.push("")
+            continue
+        }
+        let at: u64 = 0
+        while at < line.len() {
+            let b = ui.tokens.wrap_break(line, at, line.len(), std.num.max(width, 1))
+            // A cut that does not advance would never end.
+            let next = std.num.max(b.next, at + 1)
+            out.push(line[at..b.end].clone())
+            at = next
+        }
+    }
+    out
+}
+
+/// The messages as rows of text. A sender is named once for a run of messages.
+pub fn rows(c: Chat, width: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let last_sender = ""
+    let last_ts: u64 = 0
+    for text in c.messages {
+        let m = cursor(text)
+        let sender = one_line(text_at(m, "sender"))
+        let ts = number_at(m, "ts")
+        if sender != last_sender || ts > last_ts + 300_000 {
+            if !out.is_empty() { out.push(Row { text: "", look: .Body }) }
+            out.push(Row { text: "$sender  ${when(ts, c.now.ms, c.now.zone_s)}", look: if flag_at(m, "own") { .Me } else { .Sender } })
+        }
+        last_sender = sender
+        last_ts = ts
+        let marks = ""
+        if flag_at(m, "edited") { marks.push(" (edited)") }
+        if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
+        if !text_at(m, "thread").is_empty() { marks.push(" (thread)") }
+        for line in wrap(safe("${body_of(m)}$marks"), width - std.num.min(width, 2)) {
+            out.push(Row { text: "  $line", look: .Body })
+        }
+        let reactions = raw_at(m, "reactions")
+        if reactions != "null" {
+            let shown = "  "
+            let fields = cursor(reactions)
+            while (fields.next_field() ?? .None) is .Some(f) { shown.push("${one_line(f.key_str() ?? "?")} ${f.value.as_u64() ?? 0}  ") }
+            out.push(Row { text: shown, look: .Quiet })
+        }
+    }
+    out
+}
+
+/// The first of `total` rows to show in `height` when `scroll` rows are below the window.
+pub fn window_start(total: u64, height: u64, scroll: u64) -> u64 {
+    if total <= height { return 0 }
+    let most = total - height
+    most - std.num.min(scroll, most)
+}
+
+pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let height = v.height()
+    let total = v.width()
+    // On a narrow terminal the list gives way to the conversation once a room is open.
+    let narrow = total < 70
+    let list = !narrow || c.open.is_empty()
+    let list_width: u16 = if narrow { total } else { ROOMS_WIDTH }
+    let chat_width: u16 = if narrow { total } else { total - ROOMS_WIDTH }
+    let body = if height > 1 { height - 1 } else { 1 }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(body) }) { mut v =>
+            if list { draw_rooms(c, mut v, th, list_width, body) }
+            if !narrow || !list { draw_chat(mut c, mut v, th, chat_width, body) }
+        }
+        let pen = if c.failed { th.danger } else { th.quiet }
+        let status = if c.status.is_empty() { "${c.me}   Enter sends, PgUp scrolls, /help, Ctrl-C quits" } else { c.status.clone() }
+        v.text(" ${ui.tokens.fit(status, total.to_u64() - std.num.min(total.to_u64(), 2), .Right)}", tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, width: .Fill })
+    }
+}
+
+priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
+    v.col(tui.Box { width: .Fixed(width), height: .Fill, background: th.sunken, clip: true }) { mut v =>
+        let shown = height.to_u64()
+        let first = if c.selected >= shown { c.selected + 1 - shown } else { 0 }
+        for i in first..std.num.min(c.rooms.len(), first + shown) {
+            let r = c.rooms[i]
+            let mark = if r.invited { "+" } else if r.id == c.open { ">" } else { " " }
+            let count = if r.unread > 0 { " ${r.unread}" } else { "" }
+            let room = width.to_u64() - std.num.min(width.to_u64(), 3 + count.len())
+            let name = ui.tokens.fit(r.name, room, .Right)
+            let pen = if r.mentions > 0 { th.accent } else if r.unread > 0 || r.invited { th.title } else { th.text }
+            v.box_keyed("room-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if i == c.selected { th.selected } else { th.sunken } }) { mut v =>
+                v.text("$mark $name$count", tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes })
+                v.on_click(.Open(i))
+            }
+        }
+    }
+}
+
+priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
+    v.col(tui.Box { width: .Fixed(width), height: .Fill, padding: .x(1), clip: true }) { mut v =>
+        let inner = width.to_u64() - std.num.min(width.to_u64(), 2)
+        let title = if c.title.is_empty() { "vena" } else { c.title.clone() }
+        v.text(ui.tokens.fit(title, inner, .Right), tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes })
+        // One line for the title, three for the input and its border.
+        let space = if height > 5 { height.to_u64() - 4 } else { 1 }
+        let all = rows(c, inner)
+        let most = all.len() - std.num.min(all.len(), space)
+        c.scroll = std.num.min(c.scroll, most)
+        if c.scroll == most && most > 0 { c.load_older() }
+        let first = window_start(all.len(), space, c.scroll)
+        v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
+            for i in first..std.num.min(all.len(), first + space) {
+                let pen = match all[i].look {
+                    .Sender => th.accent,
+                    .Me => th.ok,
+                    .Body => th.text,
+                    .Quiet => th.quiet,
+                }
+                v.text(all[i].text, tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, height: .Fixed(1) })
+            }
+        }
+        c.input.sync_scroll(width - std.num.min(width, 4), 1)
+        tui.text_input_themed(mut v, "input", mut c.input, "Message, or /help", tui.TextInputOptions { border: .Rounded, height: .Fixed(3) })
+    }
+}
+
+priv fn Chat.flush(mut c: Chat) needs { Bridge } {
+    let requests = std.mem.take(mut c.outbox)
+    for r in requests { submit(r.tag, r.op, r.args, Policy {}) }
+}
+
+/// Hands everything the bridge has to say to the interface, and wakes it.
+priv fn pump(done: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Bridge, terminal.TermWakeSys } {
+    while !done.load(.Acquire) {
+        let json = next_event(200)
+        if json.is_empty() { continue }
+        if inbox.send(.Bridge(move json)) is .Err(_) { break }
+        let _ = waker.wake()
+    }
+}
+
+pub fn run_tui() -> u8 needs {
+    Bridge, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("vena: `tui` needs a terminal; agents use the operations or `mcp`")
+        return 2
+    }
+    let config = tui.RunConfig { title: "vena" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(1024)
+    defer std.sync.Channel.release(inbox)
+    let waker = wake.waker()
+    let done = std.sync.Atomic.new(false)
+    let chat = Chat.new(now())
+    let status: i32 = 0
+    follow("{}", Policy {})
+    chat.flush()
+    scope {
+        let pumping = fork { pump(done, inbox, waker) }
+        status = tui.run(
+            mut rt, mut chat, config, wake, inbox,
+            { mut c, mut v =>
+                draw(mut c, mut v)
+                c.flush()
+            },
+            { mut c, move msg =>
+                c.now = now()
+                match move msg {
+                    .Bridge(json) => c.on_event_json(json),
+                    .Open(at) => c.open_room(at),
+                }
+                c.flush()
+                tui.Action.Redraw
+            },
+            { mut c, ev, rx =>
+                let action = c.on_key(ev, rx)
+                c.flush()
+                action
+            },
+        )
+        done.store(true, .Release)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move pumping)
+    }
+    Bridge.close()
+    if status == 0 { 0 } else { 1 }
+}

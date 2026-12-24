@@ -1,0 +1,48 @@
+/// The little JSON this program writes, and forgiving reads of what the bridge answers.
+namespace vena
+
+pub fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+/// The text at `key`, or nothing when it is missing, null or something else.
+pub fn text_at(c: std.json.Cursor, key: str) -> str {
+    let found = c.get_field(key) ?? .None
+    if found is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn number_at(c: std.json.Cursor, key: str) -> u64 {
+    let found = c.get_field(key) ?? .None
+    if found is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+
+pub fn flag_at(c: std.json.Cursor, key: str) -> bool {
+    let found = c.get_field(key) ?? .None
+    if found is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+/// The JSON at `key` as it is written, or `null`.
+pub fn raw_at(c: std.json.Cursor, key: str) -> str {
+    let found = c.get_field(key) ?? .None
+    if found is .Some(v) { raw_text(v) } else { "null" }
+}
+
+/// The value as it is written. Broken JSON reads as `null`.
+pub fn raw_text(c: std.json.Cursor) -> str {
+    try { std.text.from_utf8_slice(c.raw()?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => "null",
+    }
+}
+
+/// The elements of the array at `key`, each as JSON.
+pub fn list_at(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = c.get_field(key) ?? .None
+    if found is .Some(v) {
+        let items = v
+        while (items.next_elem() ?? .None) is .Some(item) {
+            out.push(raw_text(item))
+        }
+    }
+    out
+}
+
+pub fn cursor(s: str) -> std.json.Cursor from { s } { std.json.Cursor.new(s) }

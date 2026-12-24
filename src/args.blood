@@ -1,0 +1,135 @@
+/// Arguments, from the command line or from an agent, checked against the operation table.
+namespace vena
+
+/// A mistake in how something was called, with the message to show.
+@derive(Show)
+pub struct Usage { pub message: str }
+
+priv fn find_param(op: Op, name: str) -> Option<Param> {
+    let wanted = name.replace("-", "_")
+    for p in op.params {
+        if p.name == wanted { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn number(name: str, text: str) -> str fails { Usage } {
+    let n = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail Usage { message: "`$name` must be a whole number, not `$text`" },
+        std.Overflow { .. } => fail Usage { message: "`$name` is too large" },
+    }
+    "$n"
+}
+
+priv fn checked_choice(p: Param, value: str) fails { Usage } {
+    if !p.choices.is_empty() && !p.choices.contains(value) {
+        fail Usage { message: "`${p.name}` is one of ${std.text.join(p.choices, ", ")}, not `$value`" }
+    }
+}
+
+/// Turns the words after an operation's name into its JSON arguments.
+pub fn parse_args(op: Op, argv: Vec<str>) -> str fails { Usage } {
+    let values = std.OrderedMap.new<str, str>()
+    let lists = std.OrderedMap.new<str, Vec<str>>()
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let only_words = false
+    while i < argv.len() {
+        let word = argv[i].clone()
+        i += 1
+        // One dash starts text, as in a list item; only two make an option.
+        if only_words || !word.starts_with("--") {
+            words.push(word)
+            continue
+        }
+        if word == "--" {
+            only_words = true
+            continue
+        }
+        let body = word[2..word.len()].clone()
+        let eq = body.find("=") ?? body.len()
+        let name = body[0..eq].clone()
+        let .Some(p) = find_param(op, name) else {
+            fail Usage { message: "`${op.name}` has no option `--$name`" }
+        }
+        let key = p.name.clone()
+        if values.contains(key) { fail Usage { message: "`--$name` is given twice" } }
+        if p.kind == .Flag {
+            if eq < body.len() { fail Usage { message: "`--$name` takes no value" } }
+            values.insert(key, "true")
+            continue
+        }
+        let value = if eq < body.len() { body[eq + 1..body.len()].clone() } else {
+            if i >= argv.len() { fail Usage { message: "`--$name` needs a value" } }
+            i += 1
+            argv[i - 1].clone()
+        }
+        checked_choice(p, value)?
+        match p.kind {
+            .Number => values.insert(key, number(name, value)?),
+            .List => {
+                let all = lists.get_cloned(key) ?? []
+                all.push(quote(value))
+                lists.insert(key, all)
+            },
+            .Text => values.insert(key, quote(value)),
+            .Flag => {},
+        }
+    }
+    let at: u64 = 0
+    for p in op.params {
+        let given = values.contains(p.name)
+        if p.positional && !given && at < words.len() {
+            values.insert(p.name.clone(), quote(words[at]))
+            at += 1
+        } else if p.required && !given {
+            fail Usage { message: "`${op.name}` needs <${p.name}>: ${p.help}" }
+        }
+    }
+    if at < words.len() {
+        fail Usage { message: "unexpected `${words[at]}` (quote text that contains spaces)" }
+    }
+    let parts: Vec<str> = []
+    values.for_each { k, v => parts.push("${quote(k)}:$v") }
+    lists.for_each { k, v => parts.push("${quote(k)}:[${std.text.join(v, ",")}]") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Checks JSON arguments an agent sent. The message says what to change.
+pub fn check_args(op: Op, args: str) fails { Usage } {
+    let c = cursor(args)
+    let kind = c.kind() ?? .Null
+    if kind != .Object { fail Usage { message: "the arguments must be an object" } }
+    let fields = c
+    while (fields.next_field() ?? .None) is .Some(field) {
+        let name = field.key_str() ?? ""
+        let .Some(p) = find_param(op, name) else {
+            let known = [q.name.clone() for q in op.params]
+            fail Usage { message: "`${op.name}` has no argument `$name`; it takes: ${std.text.join(known, ", ")}" }
+        }
+        let got = field.value.kind() ?? .Null
+        // Agents fill in null for what they leave out.
+        if got == .Null { continue }
+        let fits = match p.kind {
+            .Text => got == .Str,
+            .Number => (try field.value.as_u64()).is_ok(),
+            .Flag => got == .Bool,
+            .List => got == .Array,
+        }
+        if !fits {
+            let want = match p.kind {
+                .Text => "a string",
+                .Number => "a whole number",
+                .Flag => "true or false",
+                .List => "a list of strings",
+            }
+            fail Usage { message: "`$name` must be $want" }
+        }
+        if p.kind == .Text { checked_choice(p, field.value.as_str() ?? "")? }
+    }
+    for p in op.params {
+        if p.required && text_at(c, p.name).is_empty() {
+            fail Usage { message: "`${p.name}` is required: ${p.help}" }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+.blood/
+/vena
+/rust/target/
+/native/
+*.o

@@ -1,0 +1,329 @@
+//! Turns raw Matrix events into the flat messages agents read. Pure functions over JSON.
+
+use serde_json::{Map, Value, json};
+
+/// What one timeline event means to a reader.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Message(Value),
+    Edit { target: String, sender: String, body: String, event_id: String },
+    Reaction { target: String, sender: String, key: String, event_id: String },
+    Redaction { target: String, sender: String },
+}
+
+fn text<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
+    v.pointer(path).and_then(Value::as_str)
+}
+
+/// The body without the quoted fallback older clients put in front of replies.
+fn strip_reply_fallback(body: &str) -> &str {
+    if !body.starts_with("> ") {
+        return body;
+    }
+    let mut rest = body;
+    while rest.starts_with("> ") || rest.starts_with(">\n") {
+        match rest.find('\n') {
+            Some(end) => rest = &rest[end + 1..],
+            None => return body,
+        }
+    }
+    rest.strip_prefix('\n').unwrap_or(rest)
+}
+
+fn mentions(content: &Value, body: &str, me: &str) -> bool {
+    if content.pointer("/m.mentions/room") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let listed = content
+        .pointer("/m.mentions/user_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id == me));
+    listed || (!me.is_empty() && body.contains(me))
+}
+
+pub fn classify(event: &Value, me: &str) -> Option<Item> {
+    // A state event is not a message, whatever its type says.
+    if event.get("state_key").is_some() {
+        return None;
+    }
+    let kind = text(event, "/type")?;
+    let sender = text(event, "/sender")?;
+    let event_id = text(event, "/event_id")?;
+    let content = event.get("content")?;
+    if kind == "m.room.redaction" {
+        let target = text(event, "/redacts").or_else(|| text(content, "/redacts"))?;
+        return Some(Item::Redaction { target: target.into(), sender: sender.into() });
+    }
+    // A redacted event keeps its place but has nothing left to read.
+    if event.pointer("/unsigned/redacted_because").is_some() {
+        return None;
+    }
+    let relation = text(content, "/m.relates_to/rel_type");
+    let target = text(content, "/m.relates_to/event_id");
+    if kind == "m.reaction" {
+        return Some(Item::Reaction {
+            target: target?.into(),
+            sender: sender.into(),
+            key: text(content, "/m.relates_to/key")?.into(),
+            event_id: event_id.into(),
+        });
+    }
+    if relation == Some("m.replace") {
+        let body = text(content, "/m.new_content/body").or_else(|| text(content, "/body"))?;
+        return Some(Item::Edit {
+            target: target?.into(),
+            sender: sender.into(),
+            body: body.into(),
+            event_id: event_id.into(),
+        });
+    }
+
+    let mut out = Map::new();
+    out.insert("event_id".into(), json!(event_id));
+    out.insert("sender".into(), json!(sender));
+    out.insert("ts".into(), event.get("origin_server_ts").cloned().unwrap_or(json!(0)));
+    let (label, body) = match kind {
+        "m.room.message" => {
+            let msgtype = text(content, "/msgtype")?;
+            (msgtype.strip_prefix("m.").unwrap_or(msgtype).to_owned(), text(content, "/body")?)
+        }
+        "m.sticker" => ("sticker".to_owned(), text(content, "/body").unwrap_or("")),
+        "m.room.encrypted" => ("undecryptable".to_owned(), ""),
+        _ => return None,
+    };
+    let reply_to = text(content, "/m.relates_to/m.in_reply_to/event_id");
+    let body = if reply_to.is_some() { strip_reply_fallback(body) } else { body };
+    out.insert("type".into(), json!(label));
+    out.insert("body".into(), json!(body));
+    if sender == me {
+        out.insert("own".into(), json!(true));
+    } else if mentions(content, body, me) {
+        out.insert("mentions_me".into(), json!(true));
+    }
+    let falling_back =
+        content.pointer("/m.relates_to/is_falling_back") == Some(&Value::Bool(true));
+    if let Some(reply_to) = reply_to.filter(|_| !falling_back) {
+        out.insert("reply_to".into(), json!(reply_to));
+    }
+    if relation == Some("m.thread") {
+        out.insert("thread".into(), json!(target));
+    }
+    if content.get("url").is_some() || content.get("file").is_some() {
+        let mut media = Map::new();
+        // `filename` is only sent when the body is a caption.
+        let name = text(content, "/filename").or_else(|| text(content, "/body"));
+        media.insert("filename".into(), json!(name));
+        for (from, to) in [("mimetype", "mime"), ("size", "size"), ("w", "width"), ("h", "height")]
+        {
+            if let Some(value) = content.pointer(&format!("/info/{from}")) {
+                media.insert(to.into(), value.clone());
+            }
+        }
+        out.insert("media".into(), Value::Object(media));
+    }
+    // Servers bundle the newest edit into the event it replaces.
+    let bundled = event.pointer("/unsigned/m.relations/m.replace");
+    if let Some(edit) = bundled.filter(|e| text(e, "/sender") == Some(sender))
+        && let Some(body) = text(edit, "/content/m.new_content/body")
+    {
+        out.insert("body".into(), json!(body));
+        out.insert("edited".into(), json!(true));
+    }
+    Some(Item::Message(Value::Object(out)))
+}
+
+/// Folds events, oldest first, into messages: edits by the author replace the body, reactions are
+/// counted on their target and redacted messages disappear.
+pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
+    let items: Vec<Item> = events.iter().filter_map(|e| classify(e, me)).collect();
+    let mut messages: Vec<Value> = Vec::new();
+    for item in &items {
+        if let Item::Message(message) = item {
+            // Pages can overlap.
+            if !messages.iter().any(|m| m["event_id"] == message["event_id"]) {
+                messages.push(message.clone());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        match item {
+            Item::Edit { target, sender, body, .. } => {
+                let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
+                if let Some(message) = found.filter(|m| m["sender"] == sender.as_str()) {
+                    message["body"] = json!(body);
+                    message["edited"] = json!(true);
+                }
+            }
+            Item::Reaction { target, key, sender, .. } => {
+                let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
+                if let Some(message) = found
+                    && seen.insert((target.clone(), key.clone(), sender))
+                {
+                    let count = message["reactions"][&key].as_u64().unwrap_or(0);
+                    message["reactions"][&key] = json!(count + 1);
+                }
+            }
+            Item::Redaction { target, .. } => {
+                messages.retain(|m| m["event_id"] != target.as_str());
+            }
+            Item::Message(_) => {}
+        }
+    }
+    messages
+}
+
+/// A live event as `listen` prints it.
+pub fn live(item: Item, room_id: &str, room_name: &str) -> Value {
+    let mut out = match item {
+        Item::Message(message) => json!({ "type": "message", "message": message }),
+        Item::Edit { target, sender, body, event_id } => json!({
+            "type": "edit", "target": target, "sender": sender, "body": body, "event_id": event_id
+        }),
+        Item::Reaction { target, sender, key, event_id } => json!({
+            "type": "reaction", "target": target, "sender": sender, "key": key, "event_id": event_id
+        }),
+        Item::Redaction { target, sender } => {
+            json!({ "type": "redaction", "target": target, "sender": sender })
+        }
+    };
+    out["room_id"] = json!(room_id);
+    out["room_name"] = json!(room_name);
+    out
+}
+
+/// What `wait` is waiting for.
+#[derive(Debug, Default, Clone)]
+pub struct Want {
+    pub room: Option<String>,
+    pub sender: Option<String>,
+    pub contains: Option<String>,
+    pub thread: Option<String>,
+    pub mention: bool,
+}
+
+impl Want {
+    /// Own messages never match: an agent waits for others.
+    pub fn matches(&self, room_id: &str, message: &Value) -> bool {
+        let has = |key: &str, want: &Option<String>| {
+            want.as_ref().is_none_or(|w| message[key].as_str() == Some(w))
+        };
+        let body = message["body"].as_str().unwrap_or("").to_lowercase();
+        message["own"] != json!(true)
+            && self.room.as_deref().is_none_or(|r| r == room_id)
+            && has("sender", &self.sender)
+            && has("thread", &self.thread)
+            && (!self.mention || message["mentions_me"] == json!(true))
+            && self.contains.as_ref().is_none_or(|c| body.contains(&c.to_lowercase()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "@me:hs";
+
+    fn message(id: &str, sender: &str, body: &str) -> Value {
+        json!({"type": "m.room.message", "event_id": id, "sender": sender, "origin_server_ts": 5,
+               "content": {"msgtype": "m.text", "body": body}})
+    }
+
+    fn related(id: &str, sender: &str, kind: &str, content: Value) -> Value {
+        json!({"type": kind, "event_id": id, "sender": sender, "content": content})
+    }
+
+    fn edit(id: &str, sender: &str, target: &str, body: &str) -> Value {
+        related(id, sender, "m.room.message", json!({
+            "msgtype": "m.text", "body": format!("* {body}"), "m.new_content": {"body": body},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target}}))
+    }
+
+    fn reaction(id: &str, sender: &str, target: &str, key: &str) -> Value {
+        related(id, sender, "m.reaction", json!({
+            "m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}))
+    }
+
+    #[test]
+    fn plain_messages_are_flat() {
+        let got = fold(&[message("$1", "@a:hs", "hi @me:hs"), message("$2", ME, "yo")], ME);
+        assert_eq!(got[0], json!({"event_id": "$1", "sender": "@a:hs", "ts": 5, "type": "text",
+                                  "body": "hi @me:hs", "mentions_me": true}));
+        assert_eq!(got[1]["own"], json!(true));
+    }
+
+    #[test]
+    fn only_the_author_can_edit() {
+        let events = [message("$1", "@a:hs", "old"), edit("$2", "@b:hs", "$1", "forged")];
+        assert_eq!(fold(&events, ME)[0]["body"], "old");
+        let events = [message("$1", "@a:hs", "old"), edit("$2", "@a:hs", "$1", "new")];
+        let got = fold(&events, ME);
+        assert_eq!((got.len(), &got[0]["body"], &got[0]["edited"]), (1, &json!("new"), &json!(true)));
+    }
+
+    #[test]
+    fn a_bundled_edit_from_someone_else_is_ignored() {
+        let mut event = message("$1", "@a:hs", "old");
+        event["unsigned"] = json!({"m.relations": {"m.replace": {
+            "sender": "@b:hs", "content": {"m.new_content": {"body": "forged"}}}}});
+        assert_eq!(fold(&[event.clone()], ME)[0]["body"], "old");
+        event["unsigned"]["m.relations"]["m.replace"]["sender"] = json!("@a:hs");
+        assert_eq!(fold(&[event], ME)[0]["body"], "old".replace("old", "forged"));
+    }
+
+    #[test]
+    fn reactions_count_each_sender_once() {
+        let events = [
+            message("$1", "@a:hs", "x"),
+            reaction("$2", "@b:hs", "$1", "👍"),
+            reaction("$3", "@b:hs", "$1", "👍"),
+            reaction("$4", "@c:hs", "$1", "👍"),
+        ];
+        assert_eq!(fold(&events, ME)[0]["reactions"], json!({"👍": 2}));
+    }
+
+    #[test]
+    fn redacted_messages_disappear() {
+        let redaction = json!({"type": "m.room.redaction", "event_id": "$2", "sender": "@a:hs",
+                               "redacts": "$1", "content": {}});
+        assert!(fold(&[message("$1", "@a:hs", "x"), redaction], ME).is_empty());
+        let mut gone = message("$1", "@a:hs", "x");
+        gone["unsigned"] = json!({"redacted_because": {}});
+        assert!(fold(&[gone], ME).is_empty());
+    }
+
+    #[test]
+    fn replies_lose_their_fallback_and_threads_their_false_reply() {
+        let mut reply = message("$2", "@a:hs", "> <@me:hs> old\n> more\n\nnew");
+        reply["content"]["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$1"}});
+        let got = &fold(&[reply], ME)[0];
+        assert_eq!((&got["body"], &got["reply_to"]), (&json!("new"), &json!("$1")));
+        let mut threaded = message("$3", "@a:hs", "t");
+        threaded["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$1",
+            "is_falling_back": true, "m.in_reply_to": {"event_id": "$2"}});
+        let got = &fold(&[threaded], ME)[0];
+        assert_eq!((&got["thread"], got.get("reply_to")), (&json!("$1"), None));
+    }
+
+    #[test]
+    fn media_is_described_and_undecryptable_events_are_shown() {
+        let image = related("$1", "@a:hs", "m.room.message", json!({
+            "msgtype": "m.image", "body": "look", "filename": "a.png", "url": "mxc://hs/1",
+            "info": {"mimetype": "image/png", "size": 3}}));
+        let got = fold(&[image, related("$2", "@a:hs", "m.room.encrypted", json!({}))], ME);
+        assert_eq!(got[0]["media"], json!({"filename": "a.png", "mime": "image/png", "size": 3}));
+        assert_eq!(got[1]["type"], "undecryptable");
+    }
+
+    #[test]
+    fn wait_never_matches_own_messages() {
+        let events = [message("$1", "@a:hs", "Deploy DONE"), message("$2", ME, "deploy done")];
+        let got = fold(&events, ME);
+        let want = Want { room: Some("!r".into()), contains: Some("done".into()), ..Want::default() };
+        assert!(want.matches("!r", &got[0]));
+        assert!(!want.matches("!other", &got[0]));
+        assert!(!want.matches("!r", &got[1]));
+        let mention = Want { mention: true, ..Want::default() };
+        assert!(!mention.matches("!r", &got[0]));
+    }
+}

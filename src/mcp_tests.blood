@@ -1,0 +1,65 @@
+namespace vena
+
+priv fn answer(o: Offer, line: str) -> str {
+    match handle(o, line) {
+        .Answer(text) => text,
+        .Nothing => "nothing",
+        .Run { id, op, args } => "run $id $op $args",
+    }
+}
+
+priv fn anyone() -> Offer { Offer { policy: Policy {} } }
+
+priv fn call_line(tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+}
+
+test "a client is greeted in its own protocol version, or the newest" {
+    let hello = answer(anyone(), r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#)
+    let result = cursor(raw_at(cursor(hello), "result"))
+    assert raw_at(cursor(hello), "id") == "\"a\""
+    assert text_at(result, "protocolVersion") == "2025-03-26"
+    let newer = answer(anyone(), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#)
+    assert newer.contains("2025-11-25")
+}
+
+test "notifications are not answered, unknown methods are" {
+    assert answer(anyone(), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == "nothing"
+    assert answer(anyone(), "") == "nothing"
+    assert answer(anyone(), r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#).contains("-32601")
+    assert answer(anyone(), "{nonsense").contains("-32700")
+    assert answer(anyone(), "[]").contains("-32600")
+}
+
+test "a call is handed on with its id" {
+    assert answer(anyone(), call_line("room", "{\"room\":\"r\"}")) == "run 7 room {\"room\":\"r\"}"
+    assert answer(anyone(), call_line("status", "null")) == "run 7 status {}"
+}
+
+test "bad arguments come back as a result the model can read" {
+    let got = answer(anyone(), call_line("room", "{}"))
+    assert got.contains("\"isError\":true") && got.contains("invalid_args")
+}
+
+test "logging in and files are not offered unasked" {
+    let tools = anyone().tools()
+    for hidden in ["login", "logout", "recover", "create_recovery", "send_file", "download"] {
+        assert !tools.contains("{\"name\":\"$hidden\"")
+        assert answer(anyone(), call_line(hidden, "{}")).contains("no tool")
+    }
+    let with_files = Offer { policy: Policy { root: "/tmp" } }
+    assert with_files.tools().contains("{\"name\":\"send_file\"")
+}
+
+test "read-only offers nothing that changes anything" {
+    let o = Offer { read_only: true, policy: Policy { root: "/tmp" } }
+    for op in ops() { assert !o.has(op) || op.effect == .Read }
+    assert o.tools().contains("{\"name\":\"inbox\"")
+    assert answer(o, call_line("send", "{\"room\":\"r\",\"body\":\"b\"}")).contains("no tool")
+}
+
+test "a room limit travels with every call and removes the ways around it" {
+    let o = Offer { policy: Policy { rooms: ["!a:hs"] } }
+    assert o.policy.json() == "{\"rooms\":[\"!a:hs\"]}"
+    assert answer(o, call_line("join", "{\"room\":\"#b:hs\"}")).contains("no tool")
+}

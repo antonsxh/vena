@@ -1,0 +1,29 @@
+[package]
+name = "vena-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C ABI over matrix-rust-sdk: JSON requests in, JSON replies out"
+license = "MIT"
+publish = false
+
+[lib]
+name = "vena_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+matrix-sdk = { version = "0.21.0", features = ["bundled-sqlite", "markdown", "sso-login"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+mime_guess = "2"
+
+# The SDK is optimised once and stays built. This crate only hands JSON around, and optimising the
+# SDK's futures again inside it took minutes a build; LTO would redo all of it.
+[profile.release]
+strip = "debuginfo"
+incremental = true
+
+[profile.release.package.vena-ffi]
+opt-level = 1
+codegen-units = 64
