@@ -5,7 +5,7 @@
 //! folder files may be read from or written to.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -28,7 +28,7 @@ use matrix_sdk::{
     ruma::{
         EventId, OwnedDeviceId, OwnedEventId, OwnedServerName, OwnedTransactionId, OwnedUserId,
         RoomAliasId, RoomId, RoomOrAliasId, UInt, UserId,
-        api::client::{room::create_room, space::get_hierarchy, uiaa},
+        api::client::{message::get_message_events, room::create_room, space::get_hierarchy, uiaa},
         assign,
         events::{
             InitialStateEvent, Mentions,
@@ -56,6 +56,7 @@ use tokio::{sync::broadcast, time::Instant};
 use crate::{
     error::{OpError, OpResult},
     host::Host,
+    opened::{fetch_keys, open_page},
     packs,
     session::{Credentials, Session, room_name},
     timeline::{self, Item, Want},
@@ -64,7 +65,7 @@ use crate::{
 
 const MAX_LIMIT: u64 = 200;
 /// How many questions of one operation go to the server side by side.
-const AT_ONCE: usize = 8;
+pub const AT_ONCE: usize = 8;
 const MAX_FILE: u64 = 200 * 1024 * 1024;
 
 /// Whether losing the answer leaves nothing to worry about: reads, and sends, whose transaction id
@@ -1159,27 +1160,14 @@ fn with_left_out(policy: &Value, mut out: Value, left_out: u64) -> Value {
     out
 }
 
-/// The events as JSON, in order, marked by `trust`. Missing keys are fetched from the key backup first: the SDK does
-/// that only in the background, which would leave this answer unreadable and the next one fine.
+/// The events as JSON, in order, marked by `trust`. Missing keys are fetched from the key backup first.
 async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
-    let backups = room.client().encryption().backups();
-    // Without the recovery key there is nothing to ask for.
-    let enabled = backups.are_enabled().await;
     let locked = |event: &TimelineEvent| {
-        let value = raw(event).filter(|v| enabled && v["type"] == "m.room.encrypted")?;
+        let value = raw(event).filter(|v| v["type"] == "m.room.encrypted")?;
         value["content"]["session_id"].as_str().map(ToOwned::to_owned)
     };
     let events: Vec<TimelineEvent> = events.iter().filter(|e| raw(e).is_some()).cloned().collect();
-    let sessions: HashSet<String> = events.iter().filter_map(locked).collect();
-    let fetched: HashSet<String> = stream::iter(sessions)
-        .map(|key| async {
-            let found = backups.download_room_key(room.room_id(), &key).await.unwrap_or(false);
-            found.then_some(key)
-        })
-        .buffer_unordered(AT_ONCE)
-        .filter_map(std::future::ready)
-        .collect()
-        .await;
+    let fetched = fetch_keys(room, events.iter().filter_map(locked).collect()).await;
     let out: Vec<TimelineEvent> = stream::iter(events)
         .map(|event| async {
             if locked(&event).is_some_and(|key| fetched.contains(&key))
@@ -1217,10 +1205,12 @@ async fn history(
     let mut events: Vec<Value> = Vec::new();
     // Rooms full of joins and reactions need several pages for a few messages, but not endless ones.
     for _ in 0..8 {
-        let mut options = MessagesOptions::backward().from(from.as_deref());
-        options.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
-        let page = room.messages(options).await?;
-        events.extend(trust::sift(policy, readable(room, &page.chunk).await, left_out));
+        let mut request = get_message_events::v3::Request::backward(room.room_id().to_owned());
+        request.from = from.take();
+        request.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
+        let page = room.client().send(request).await?;
+        let open = open_page(room, &page.chunk).await;
+        events.extend(trust::sift(policy, trust::mark(room, &open).await, left_out));
         from = page.end.filter(|_| !page.chunk.is_empty());
         let count = events
             .iter()

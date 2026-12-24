@@ -5,6 +5,7 @@
 
 mod error;
 mod host;
+mod opened;
 mod ops;
 mod packs;
 mod picture;
