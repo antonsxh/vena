@@ -9,6 +9,9 @@ pub shareable extern service Bridge {
     fn next(timeout_ms: u64) -> i64 = "vena_next";
     fn take(mut out: [u8]) -> i64 = "vena_take";
     fn close() = "vena_close";
+    fn serve(config: [u8]) -> i64 = "vena_serve";
+    fn respond(answer: [u8]) -> i32 = "vena_respond";
+    fn hang_up() = "vena_hang_up";
 }
 
 /// Which account the caller acts as and what it may touch, as the bridge enforces it. The two travel
@@ -71,7 +74,7 @@ pub fn open(accounts: Vec<Account>) -> Reply needs { Bridge } {
 }
 
 /// What a request says about its caller. It comes last, where nothing in the arguments can replace it.
-priv fn caller(p: Policy) -> str {
+pub fn caller(p: Policy) -> str {
     let account = if p.account.is_empty() { "" } else { ",\"account\":${quote(p.account)}" }
     "\"policy\":${p.json()}$account"
 }
@@ -92,3 +95,8 @@ pub fn follow(args: str, policy: Policy) needs { Bridge } {
 
 /// The next live event or submitted operation's outcome as JSON; empty when none came in time.
 pub fn next_event(timeout_ms: u64) -> str needs { Bridge } { taken(Bridge.next(timeout_ms)) }
+
+/// Starts listening for HTTP. Requests come from `next_event`, and each gets one `respond`.
+pub fn serve_on(config: str) -> Reply needs { Bridge } { Reply.parse(taken(Bridge.serve(config))) }
+
+pub fn respond(answer: str) needs { Bridge } { let _ = Bridge.respond(answer) }

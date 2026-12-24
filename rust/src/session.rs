@@ -201,7 +201,7 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Writes a private file whole or not at all.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     let _ = std::fs::remove_file(&temporary);
     let mut file =

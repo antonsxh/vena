@@ -3999,6 +3999,9 @@ dependencies = [
  "base64 0.22.1",
  "color_quant",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "matrix-sdk",
  "matrix-sdk-base",
@@ -4008,6 +4011,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

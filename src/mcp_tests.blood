@@ -110,7 +110,7 @@ test "an answer names the account it is from" {
 
 priv fn words_of(argv: Vec<str>) -> str {
     try {
-        let all = mcp_words(parse_globals(argv)?.sections)?
+        let all = offer_words("mcp", parse_globals(argv)?.sections)?
         let each = [std.text.join(w, " ") for w in all]
         std.text.join(each, " | ")
     } catch { Usage { message } => message }

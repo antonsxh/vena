@@ -4,7 +4,7 @@ Package {
     entry: "vena.main"
     toolchain: "0.0.22"
     ffi: Ffi {
-        symbols: ["vena_open", "vena_call", "vena_submit", "vena_follow", "vena_next", "vena_take", "vena_close"]
+        symbols: ["vena_open", "vena_call", "vena_submit", "vena_follow", "vena_next", "vena_take", "vena_close", "vena_serve", "vena_respond", "vena_hang_up"]
         linux: Link { libs: ["vena_ffi", "m"], lib_dirs: ["native"] }
         macos: Link {
             libs: ["vena_ffi"]

@@ -1,0 +1,145 @@
+namespace vena
+
+priv fn one_offer() -> Vec<Offer> { [Offer { policy: Policy { account: "default" } }] }
+
+priv fn work_and_home() -> Vec<Offer> {
+    [
+        Offer { read_only: true, policy: Policy { account: "work", rooms: ["!w:hs"], verified: true } },
+        Offer { policy: Policy { account: "home" } },
+    ]
+}
+
+priv fn post(path: str, body: str) -> Asked {
+    Asked { id: 1, method: "POST", path: path.clone(), content_type: "application/json; charset=utf-8", body: body.clone() }
+}
+
+priv fn get(path: str) -> Asked { Asked { id: 1, method: "GET", path: path.clone() } }
+
+/// What happens to a request, in a line.
+priv fn done(offers: Vec<Offer>, a: Asked) -> str {
+    match route(offers, a) {
+        .Say { status, body } => "$status $body",
+        .Wrong { allow } => "405 $allow",
+        .Run { op, args, policy, rpc } => "run $op $args ${policy.json()}${if rpc.is_empty() { "" } else { " for $rpc" }}",
+        .Follow { of, args } => "follow $args ${std.text.join([caller(p) for p in of], " | ")}",
+    }
+}
+
+test "each operation has a path, and gets the arguments as they were sent" {
+    let o = one_offer()
+    assert done(o, post("/v1/send", "{\"room\":\"r\",\"body\":\"b\"}")) == "run send {\"room\":\"r\",\"body\":\"b\"} {}"
+    assert done(o, post("/v1/inbox", "")) == "run inbox {} {}"
+    assert done(o, get("/v1/send")) == "405 POST" && done(o, post("/v1/events", "{}")) == "405 GET"
+    for path in ["/", "/v1", "/v1/", "/v1/nope", "/v1/send/", "/v2/send", "/v1/openapi.yaml"] {
+        assert done(o, post(path, "{}")).starts_with("404 ")
+    }
+}
+
+test "bad arguments are refused with the same words as over MCP" {
+    let o = one_offer()
+    let got = done(o, post("/v1/room", "{}"))
+    assert got.starts_with("400 ") && got.contains("`room` is required")
+    let mcp = done(o, post("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"room\",\"arguments\":{}}}"))
+    assert mcp.contains("`room` is required")
+    for bad in ["{", "[]", "7", "{\"room\":\"r\"} {}", "{\"room\":\"r\"},\"policy\":{\"rooms\":[]}"] {
+        assert done(o, post("/v1/room", bad)).starts_with("400 ")
+    }
+    let form = post("/v1/room", "{\"room\":\"r\"}")
+    form.content_type = "text/plain"
+    assert done(o, form).starts_with("415 ")
+}
+
+test "what MCP does not offer, HTTP does not either, without saying whether it exists" {
+    let o = one_offer()
+    for op in ops() {
+        let http = done(o, post("/v1/${op.name}", "{}"))
+        assert http.starts_with("404 ") == (offered(o, op) is .None)
+    }
+    let unknown = done(o, post("/v1/nope", "{}"))
+    for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "key_sharing", "trust", "send_file"] {
+        assert done(o, post("/v1/$hidden", "{}")) == unknown.replace("nope", hidden)
+    }
+    let quiet: Vec<Offer> = [Offer { read_only: true, policy: Policy { account: "a" } }]
+    assert done(quiet, post("/v1/send", "{\"room\":\"r\",\"body\":\"b\"}")).starts_with("404 ")
+}
+
+test "limits belong to the account that is named, and travel with the call" {
+    let o = work_and_home()
+    assert done(o, post("/v1/room", "{\"room\":\"r\"}")).starts_with("400 ")
+    assert done(o, post("/v1/room", "{\"account\":\"work\",\"room\":\"r\"}")) == "run room {\"room\":\"r\"} {\"rooms\":[\"!w:hs\"],\"verified\":true}"
+    assert done(o, post("/v1/send", "{\"account\":\"work\",\"room\":\"r\",\"body\":\"b\"}")).starts_with("400 ")
+    assert done(o, post("/v1/room", "{\"account\":\"work\",\"room\":\"r\",\"account\":\"home\"}")).contains("!w:hs")
+}
+
+test "event streams keep to the limits, and to what was asked for" {
+    let o = work_and_home()
+    let all = done(o, get("/v1/events"))
+    assert all.contains("\"rooms\":[\"!w:hs\"]") && all.contains("\"account\":\"home\"")
+    let a = get("/v1/events")
+    a.account = "work"
+    a.room = "!x:hs"
+    // The room asked for comes on top of the ones allowed, and does not replace them.
+    assert done(o, a) == "follow {\"room\":\"!x:hs\"} \"policy\":{\"rooms\":[\"!w:hs\"],\"verified\":true},\"account\":\"work\""
+    a.room = "Team"
+    assert done(o, a).starts_with("400 ")
+    a.room = ""
+    a.account = "other"
+    assert done(o, a).starts_with("400 ")
+}
+
+test "MCP over HTTP answers with JSON, accepts notifications and knows its versions" {
+    let o = one_offer()
+    let hello = done(o, post("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"))
+    assert hello.starts_with("200 {\"jsonrpc\"") && hello.contains("2025-06-18")
+    assert done(o, post("/mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) == "202 "
+    assert done(o, post("/mcp", call_line("room", "{\"room\":\"r\"}"))) == "run room {\"room\":\"r\"} {} for 7"
+    assert done(o, post("/mcp", "{nonsense")).starts_with("400 ") && done(o, post("/mcp", "[]")).starts_with("400 ")
+    assert done(o, get("/mcp")) == "405 POST"
+    let a = post("/mcp", call_line("room", "{\"room\":\"r\"}"))
+    a.protocol = "1999-01-01"
+    assert done(o, a).starts_with("400 ")
+    a.protocol = "2025-11-25"
+    assert done(o, a).starts_with("run ")
+}
+
+test "errors have fitting statuses, and an outcome finds its request" {
+    for (code, status) in [("invalid_args", 400u64), ("denied", 403u64), ("device_not_verified", 403u64), ("not_found", 404u64), ("ambiguous", 409u64), ("rate_limited", 429u64), ("internal", 500u64), ("server", 502u64), ("busy", 503u64), ("not_logged_in", 503u64), ("timeout", 504u64)] {
+        assert http_status(code) == status
+    }
+    let good = Reply { ok: true, data: "{\"a\":1}", error: "" }
+    let plain = cursor(finished(cursor("{\"http\":5}"), good, "work"))
+    assert number_at(plain, "id") == 5 && number_at(plain, "status") == 200 && text_at(plain, "body") == "{\"a\":1,\"account\":\"work\"}"
+    let failed = cursor(finished(cursor("{\"http\":5}"), Reply.failure("denied", "no"), ""))
+    assert number_at(failed, "status") == 403 && text_at(failed, "body").starts_with("{\"error\":{\"code\":\"denied\"")
+    // Over MCP a failure is a result like any other, under the ID of the call.
+    let rpc = cursor(finished(cursor("{\"http\":5,\"rpc\":\"x\"}"), Reply.failure("denied", "no"), ""))
+    assert number_at(rpc, "status") == 200 && text_at(rpc, "body").contains("\"id\":\"x\"") && text_at(rpc, "body").contains("\"isError\":true")
+}
+
+test "the OpenAPI description has exactly what is offered" {
+    for o in [one_offer(), work_and_home()] {
+        let doc = openapi(o)
+        assert (try cursor(doc).raw()).is_ok()
+        let paths = cursor(raw_at(cursor(doc), "paths"))
+        let count: u64 = 0
+        for op in ops() {
+            let entry = raw_at(paths, "/v1/${op.name}")
+            assert (entry == "null") == (offered(o, op) is .None)
+            if offered(o, op) is .Some(shown) {
+                count += 1
+                assert entry.contains(shown.schema()) && entry.contains(quote(op.help))
+            }
+        }
+        assert doc.split("\"operationId\"").len() == count + 2
+    }
+    assert text_at(cursor(raw_at(cursor(raw_at(cursor(raw_at(cursor(openapi(one_offer())), "components")), "securitySchemes")), "token")), "scheme") == "bearer"
+}
+
+test "options about the server are not mistaken for limits of an account" {
+    let l = listening(parse_globals(["serve", "--listen", "0.0.0.0:80", "--account", "a", "--room", "r", "--host=vena", "--account", "b", "--read-only"])?.sections)?
+    assert l.listen == "0.0.0.0:80" && l.hosts == ["vena"]
+    let words = [std.text.join(each, " ") for each in offer_words("serve", l.rest)?]
+    assert words == ["--room r", "--read-only"]
+    assert listening(parse_globals(["serve"])?.sections)?.listen == "127.0.0.1:8420"
+    assert (try listening(parse_globals(["serve", "--listen"])?.sections)).is_err()
+}

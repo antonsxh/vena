@@ -5,7 +5,7 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import html, json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
+import html, http.client, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -859,6 +859,234 @@ def test_german(a, b, room):
     german = {"LC_ALL": "de_AT.UTF-8"}
     assert "not encrypted" in b.raw("--human", "rooms", env=german).stdout
     assert "no room" in b.fails("not_found", 4, "messages", "nowhere", env=german)["message"]
+
+
+class Api:
+    """`vena serve` for an account, asked over real HTTP."""
+
+    def __init__(self, account, *options, token="a-token-for-the-tests", prefix=()):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.token = token
+        env = {**os.environ, **({"VENA_SERVE_TOKEN": token} if token else {})}
+        self.p = subprocess.Popen([*prefix, *account.cmd("serve", "--listen", f"127.0.0.1:{self.port}", *options)],
+                                  stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, env=env)
+        self.log = ""
+        while "serving on" not in self.log:
+            line = self.p.stderr.readline()
+            assert line, f"the server did not start: {self.log}"
+            self.log += line
+
+    def ask(self, method, path, body=None, timeout=40, **headers):
+        """The status, the headers and the JSON of an answer."""
+        given = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        given.update({k.replace("_", "-"): v for k, v in headers.items()})
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            text = body if body is None or isinstance(body, str) else json.dumps(body)
+            c.request(method, path, text, {k: v for k, v in given.items() if v is not None})
+            r = c.getresponse()
+            raw = r.read().decode()
+            return r.status, r.headers, json.loads(raw) if raw else None
+        finally:
+            c.close()
+
+    def do(self, op, **args):
+        status, _, data = self.ask("POST", f"/v1/{op}", args)
+        return status, data
+
+    def raw(self, text, timeout=15):
+        """Whatever is sent, down to the byte."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+            s.sendall(text)
+            got = b""
+            try:
+                while part := s.recv(65536):
+                    got += part
+            except ConnectionResetError:
+                pass
+            return got
+
+    def events(self, path="/v1/events"):
+        """An open stream, and the events on it."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("GET", path, headers={"Authorization": f"Bearer {self.token}"})
+        r = c.getresponse()
+        assert (r.status, r.headers["Content-Type"]) == (200, "text/event-stream"), r.status
+        assert r.readline().startswith(b":"), "nothing was said when the stream opened"
+        def each():
+            for line in r:
+                if line.startswith(b"data: "):
+                    yield json.loads(line[6:])
+        return c, each()
+
+    def stop(self):
+        self.p.terminate()
+        code = self.p.wait(20)
+        self.log += self.p.stderr.read()
+        assert self.token is None or self.token not in self.log, "the token was logged"
+        return code
+
+
+def test_serve(a, b, room):
+    """Other programs write and read over HTTP, and get no further than the token and the limits."""
+    api = Api(b)
+    status, sent = api.do("send", room=room, body="disk full")
+    assert status == 200 and sent["encrypted"], (status, sent)
+    assert bodies(a, room)[-1] == "disk full"
+    assert api.do("messages", room=room)[1]["messages"][-1]["event_id"] == sent["event_id"]
+    assert api.ask("POST", "/v1/status")[2]["host_pid"] == api.p.pid
+
+    # Errors look as everywhere else, with a fitting status.
+    for op, args, want, code in [("messages", {"room": "nowhere"}, 404, "not_found"), ("room", {}, 400, "invalid_args"),
+                                 ("wait", {"room": room, "timeout": 1}, 504, "timeout"), ("login", {}, 404, "not_found")]:
+        status, data = api.do(op, **args)
+        assert (status, data["error"]["code"]) == (want, code), (op, status, data)
+
+    # Nobody gets in without the token, or from another website.
+    for headers in [{"Authorization": None}, {"Authorization": "Bearer wrong-token-altogether"}, {"Authorization": f"Bearer {api.token}x"}]:
+        status, got, data = api.ask("POST", "/v1/status", **headers)
+        assert status == 401 and got["WWW-Authenticate"] == "Bearer" and data["error"]["code"] == "denied"
+    assert api.ask("GET", f"/v1/openapi.json?token={api.token}", Authorization=None)[0] == 401
+    assert api.ask("POST", "/v1/status", Host="evil.example")[0] == 421
+    assert api.ask("POST", "/v1/status", Origin="https://evil.example")[0] == 403
+    status, got, _ = api.ask("POST", "/v1/status", Origin=f"http://127.0.0.1:{api.port}")
+    assert status == 200 and not [h for h in got if h.lower().startswith("access-control")]
+    assert api.ask("OPTIONS", "/v1/status", Origin="https://evil.example", Authorization=None)[0] == 403
+
+    # Too much is turned away, whether or not its size is announced.
+    assert api.ask("POST", "/v1/send", "x" * (1 << 20) + "x")[0] == 413
+    head = f"POST /v1/send HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api.token}\r\n"
+    assert b" 413 " in api.raw((head + f"Content-Length: {1 << 40}\r\n\r\n").encode())
+    chunk = b"10000\r\n" + b"x" * 65536 + b"\r\n"
+    assert b" 413 " in api.raw((head + "Transfer-Encoding: chunked\r\n\r\n").encode() + chunk * 17)
+    assert b" 431 " in api.raw((head + f"X-Big: {'x' * 40000}\r\n\r\n").encode())
+    assert api.ask("POST", "/v1/status", Content_Type="text/plain", body="{}")[0] == 415
+    status, got, _ = api.ask("GET", "/v1/send")
+    assert status == 405 and got["Allow"] == "POST"
+
+    doc = api.ask("GET", "/v1/openapi.json")[2]
+    assert doc["paths"]["/v1/send"]["post"]["requestBody"]["content"]["application/json"]["schema"]["required"] == ["room", "body"]
+    assert "/v1/login" not in doc["paths"] and "/v1/send_file" not in doc["paths"]
+
+    assert api.stop() == 0
+    # Without a token of one's own, one is made and kept, and is the same the next time.
+    first = Api(b, token=None)
+    kept = b.home / "serve.token"
+    first.token = kept.read_text().strip()
+    assert (kept.stat().st_mode & 0o777, len(first.token)) == (0o600, 64) and str(kept) in first.log
+    assert first.do("status")[0] == 200 and first.stop() == 0
+    second = Api(b, token=None)
+    second.token = kept.read_text().strip()
+    assert second.token == first.token and second.do("status")[0] == 200 and second.stop() == 0
+    b.fails("invalid_args", 2, "serve", "--listen", "127.0.0.1:0", env={"VENA_SERVE_TOKEN": "short"})
+
+
+def test_serve_many(a, b, room):
+    """On a single processor: a long wait, open streams and slow clients hold up nobody."""
+    api = Api(b, prefix=("taskset", "-c", "0") if shutil.which("taskset") else ())
+    slow = [socket.create_connection(("127.0.0.1", api.port)) for _ in range(20)]
+    for s in slow:
+        s.sendall(b"POST /v1/send HTTP/1.1\r\nHost: ")
+    streams = [api.events(f"/v1/events?room={urllib.parse.quote(room)}") for _ in range(10)]
+    with ThreadPoolExecutor(30) as pool:
+        waits = [pool.submit(api.do, "wait", room=room, contains="the end", timeout=60) for _ in range(10)]
+        time.sleep(1)
+        started = time.time()
+        sent = [pool.submit(api.do, "send", room=room, body=f"n{i}") for i in range(15)]
+        assert all(f.result()[0] == 200 for f in sent)
+        assert time.time() - started < 15, "the waits held up the rest"
+        assert not any(w.done() for w in waits)
+        a.ok("send", room, "the end")
+        assert all(w.result()[1]["message"]["body"] == "the end" for w in waits)
+    for c, events in streams:
+        seen = set()
+        while "the end" not in seen:
+            event = next(events)
+            assert event.get("room_id", room) == room and event["type"] not in ("verification", "login")
+            seen.add(event.get("message", {}).get("body"))
+        c.close()
+
+    # A wait whose client has gone ends, so that there is room for others: 128 fit at a time.
+    for _ in range(3):
+        gone = [socket.create_connection(("127.0.0.1", api.port)) for _ in range(60)]
+        body = json.dumps({"room": room, "timeout": 600}).encode()
+        for s in gone:
+            s.sendall(b"POST /v1/wait HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer "
+                      + api.token.encode() + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        time.sleep(1)
+        for s in gone:
+            s.close()
+        time.sleep(1)
+    assert api.do("wait", room=room, timeout=1)[0] == 504
+    for s in slow:
+        s.close()
+
+    # Stopping answers what is under way and does not sit out a wait.
+    with ThreadPoolExecutor() as pool:
+        last = pool.submit(api.do, "wait", room=room, timeout=600)
+        time.sleep(1)
+        started = time.time()
+        assert api.stop() == 0 and time.time() - started < 10
+        status, data = last.result()
+        assert (status, data["error"]["code"]) == (503, "busy"), (status, data)
+
+
+def test_serve_limits(a, b, room):
+    """The limits of MCP hold over HTTP, for events and for MCP over HTTP as well."""
+    (WORK / "outside").write_text("x")
+    folder = WORK / "allowed"
+    folder.mkdir()
+    (folder / "ok.txt").write_text("fine")
+    hidden = b.ok("create", "--name", "hidden", "--unencrypted")["room_id"]
+    api = Api(b, "--room", room, "--files", str(folder), "--verified-only")
+    assert api.do("messages", room=hidden)[0] == 403 and api.do("event", room=hidden, event="$x")[0] == 403
+    assert [r["room_id"] for r in api.do("rooms")[1]["rooms"]] == [room]
+    assert api.do("create", name="x")[0] == 404
+    assert api.do("send_file", room=room, path=str(WORK / "outside"))[0] == 403
+    assert api.do("send_file", room=room, path=str(folder / "ok.txt"))[0] == 200
+    # Limits cannot be brought along, neither beside the arguments nor behind them.
+    policy = json.dumps({"rooms": [hidden]})
+    assert api.ask("POST", "/v1/messages", f'{{"room":"{hidden}","policy":{policy}}}')[0] == 400
+    assert api.ask("POST", "/v1/messages", f'{{"room":"{hidden}"}},"policy":{policy}')[0] == 400
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "unproven"})
+    c, events = api.events(f"/v1/events?room={urllib.parse.quote(hidden)}")
+    d, allowed = api.events()
+    b.ok("send", hidden, "not for the stream")
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "unproven again"})
+    a.ok("send", room, "for the stream")
+    while True:
+        event = next(allowed)
+        assert event.get("room_id", room) == room
+        body = event.get("message", {}).get("body")
+        assert body != "unproven again"
+        if body == "for the stream":
+            break
+    c.sock.settimeout(1)
+    try:
+        assert next(events, None) is None
+    except TimeoutError:
+        pass
+    c.close()
+    d.close()
+
+    def rpc(method, params=None, **headers):
+        message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        return api.ask("POST", "/mcp", message, Accept="application/json, text/event-stream", **headers)
+
+    status, _, hello = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}})
+    assert status == 200 and hello["result"]["protocolVersion"] == "2025-11-25"
+    assert api.ask("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})[0] == 202
+    names = {t["name"] for t in rpc("tools/list", MCP_Protocol_Version="2025-11-25")[2]["result"]["tools"]}
+    assert {"send", "send_file"} <= names and not names & {"login", "create", "recover"}
+    result = rpc("tools/call", {"name": "messages", "arguments": {"room": hidden}})[2]["result"]
+    assert result["isError"] and json.loads(result["content"][0]["text"])["error"]["code"] == "denied"
+    result = rpc("tools/call", {"name": "send", "arguments": {"room": room, "body": "over MCP and HTTP"}})[2]["result"]
+    assert not result["isError"] and bodies(a, room)[-1] == "over MCP and HTTP"
+    assert rpc("tools/list", MCP_Protocol_Version="1999-01-01")[0] == 400
+    assert api.ask("GET", "/mcp")[0] == 405 and rpc("tools/list", Authorization=None)[0] == 401
+    assert api.stop() == 0
 
 
 def main():

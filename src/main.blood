@@ -100,6 +100,7 @@ vena: Matrix for agents, in the terminal
   vena login @name:server      log in (or --oauth, --sso), then:
   vena tui                     chat in the terminal
   vena mcp                     serve agents over the Model Context Protocol
+  vena serve                   serve other programs over HTTP
   vena listen [--room ROOM]    print live events, one JSON object a line
   vena verify [@user:server]        verify a device or person by comparing emoji
   vena accounts                list the accounts on this computer
@@ -115,11 +116,16 @@ Operations (`vena OPERATION --help` for the arguments):
     }
     out.push("""
 
-MCP options:
+Options of `mcp` and `serve`:
   --read-only       offer only tools that change nothing
   --room ROOM       allow only this room (repeatable)
   --files FOLDER    offer send_file, download, set_avatar and pack_add, inside this folder
   --verified-only   leave out messages whose sender is not proven
+
+Options of `serve`:
+  --listen ADDRESS:PORT   default 127.0.0.1:8420
+  --host NAME       another name it is reached by, as in http://NAME (repeatable)
+  The token comes from VENA_SERVE_TOKEN, or is made once and kept with the account.
 
 TUI options:
   --no-images       do not load pictures
@@ -129,7 +135,8 @@ TUI options:
 Everywhere:
   --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena)
   --account NAME    another account beside it; NAME=FOLDER for one kept elsewhere.
-                    `tui` and `mcp` take several, and in `mcp` each is followed by its own options
+                    `tui`, `mcp` and `serve` take several, and in the last two each is
+                    followed by its own options
   --json, --human   choose the output; JSON is the default when it is not a terminal
 
 Exit status: 0 done, 2 wrong arguments, 3 log in first, 4 not found, 5 not allowed,
@@ -302,8 +309,20 @@ priv fn listen(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usa
     0
 }
 
+/// Listens for signals from the start: threads that are there earlier would not leave them to us.
+/// In a container nothing else would end the process.
+priv fn serve_until_told(accounts: Vec<Account>, sections: Vec<Section>, json: bool) -> u8 needs { Bridge, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { Usage } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => fail Usage { message: "this system does not let vena listen for signals" },
+    }
+    defer { std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} } }
+    let opened = open(accounts)
+    if !opened.ok { return complain(opened, json) }
+    serve(accounts, sections, signals, json)?
+}
+
 priv fn start(argv: Vec<str>) -> u8 needs {
-    Bridge, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
+    Bridge, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks,
     std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
 } fails { Usage } {
     let g = parse_globals(argv)?
@@ -326,14 +345,15 @@ priv fn start(argv: Vec<str>) -> u8 needs {
     if g.help {
         return say(if op is .Some(o) { op_help(o) } else { help() })
     }
-    if op is .None && name != "tui" && name != "mcp" && name != "listen" && name != "verify" {
+    if op is .None && !one_of(name, ["tui", "mcp", "serve", "listen", "verify"]) {
         fail Usage { message: "there is no `$name`; `vena help` lists what there is" }
     }
     let json = g.json || (!g.human && !std.sys.Stdio.is_tty(1))
     let accounts = accounts_of(data_dir(g)?, g.sections)?
-    if accounts.len() > 1 && name != "tui" && name != "mcp" {
-        fail Usage { message: "`$name` acts as one account at a time; only `tui` and `mcp` take several" }
+    if accounts.len() > 1 && !one_of(name, ["tui", "mcp", "serve"]) {
+        fail Usage { message: "`$name` acts as one account at a time; only `tui`, `mcp` and `serve` take several" }
     }
+    if name == "serve" { return serve_until_told(accounts, g.sections, json)? }
     let opened = open(accounts)
     if !opened.ok { return complain(opened, json) }
     if op is .Some(o) { return run_op(o, rest, json)? }

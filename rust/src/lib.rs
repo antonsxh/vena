@@ -8,6 +8,7 @@ mod host;
 mod ops;
 mod packs;
 mod picture;
+mod serve;
 mod session;
 mod timeline;
 mod trust;
@@ -31,11 +32,13 @@ use tokio::task::JoinSet;
 use crate::{
     error::{OpError, envelope},
     host::Engine,
+    serve::{AbortOnDrop, Server},
 };
 
 struct Bridge {
     runtime: tokio::runtime::Runtime,
     engines: Vec<Arc<Engine>>,
+    server: OnceLock<Arc<Server>>,
     events: Mutex<Receiver<Value>>,
     sender: Sender<Value>,
     submitted: Mutex<JoinSet<()>>,
@@ -110,10 +113,11 @@ fn bridge(config: &Value) -> Result<Bridge, OpError> {
     let (sender, receiver) = channel();
     let mut engines = Vec::new();
     for (name, folder) in folders {
-        engines.push(Arc::new(Engine::new(name, folder, sender.clone())?));
+        engines.push(Arc::new(Engine::new(name, folder)?));
     }
     let submitted = Mutex::new(JoinSet::new());
-    Ok(Bridge { runtime, engines, events: Mutex::new(receiver), sender, submitted })
+    let server = OnceLock::new();
+    Ok(Bridge { runtime, engines, server, events: Mutex::new(receiver), sender, submitted })
 }
 
 /// Prepares the library. Leaves an envelope to take; touches neither network nor account.
@@ -159,6 +163,7 @@ fn prepare(request: &mut Value) {
 /// Runs a request as a task, so that a panic in the SDK becomes an error and not the end.
 async fn answer(engine: Arc<Engine>, request: Value) -> Value {
     let task = tokio::spawn(async move { engine.call(&request).await });
+    let _gone = AbortOnDrop(task.abort_handle());
     let panicked = |_| envelope(Err(OpError::new("internal", "the Matrix library panicked")));
     task.await.unwrap_or_else(panicked)
 }
@@ -195,8 +200,16 @@ pub unsafe extern "C" fn vena_submit(ptr: *const u8, len: usize) -> i32 {
     let (engine, sender) = (bridge.engine(&request), bridge.sender.clone());
     let mut submitted = bridge.submitted.lock().unwrap_or_else(|e| e.into_inner());
     while submitted.try_join_next().is_some() {}
-    submitted.spawn_on(
+    // A `wait` for a client over HTTP is counted, and ends with the client's connection.
+    let asked = request.pointer("/tag/http").and_then(Value::as_u64);
+    let waiting = asked.zip(bridge.server.get()).filter(|_| request["op"] == "wait");
+    let (permit, engine) = match waiting.map(|(id, server)| server.may_wait(id)).transpose() {
+        Ok(permit) => (permit, engine),
+        Err(error) => (None, Err(error)),
+    };
+    let task = submitted.spawn_on(
         async move {
+            let _permit = permit;
             let tag = request["tag"].take();
             let account = request["account"].clone();
             let reply = match engine {
@@ -208,6 +221,9 @@ pub unsafe extern "C" fn vena_submit(ptr: *const u8, len: usize) -> i32 {
         },
         bridge.runtime.handle(),
     );
+    if let Some((id, server)) = waiting {
+        server.waits(id, task);
+    }
     0
 }
 
@@ -222,8 +238,60 @@ pub unsafe extern "C" fn vena_follow(ptr: *const u8, len: usize) -> i32 {
     let Some(bridge) = BRIDGE.get() else { return -1 };
     request["op"] = json!("follow");
     let Ok(engine) = bridge.engine(&request) else { return -1 };
-    bridge.runtime.spawn(async move { engine.follow(request).await });
+    let sender = bridge.sender.clone();
+    let deliver = move |event| sender.send(event).is_ok();
+    bridge.runtime.spawn(async move { engine.follow(request, deliver).await });
     0
+}
+
+/// Starts serving HTTP and leaves an envelope with the address. Requests arrive through
+/// `vena_next` as `{"type": "http", "id", ...}` and are answered with `vena_respond`.
+///
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vena_serve(ptr: *const u8, len: usize) -> i64 {
+    // SAFETY: promised by the caller.
+    let Some(config) = (unsafe { json_in(ptr, len) }) else {
+        return failure("invalid_args", "the configuration is not JSON");
+    };
+    let Some(bridge) = BRIDGE.get() else { return failure("internal", "not opened") };
+    let Some(first) = bridge.engines.first() else { return failure("internal", "no account") };
+    let start =
+        Server::start(&config, first.folder(), bridge.engines.clone(), bridge.sender.clone());
+    match bridge.runtime.block_on(start) {
+        Ok((server, about)) => match bridge.server.set(server) {
+            Ok(()) => put(&envelope(Ok(about))),
+            Err(_) => failure("internal", "serving already"),
+        },
+        Err(error) => put(&envelope(Err(error))),
+    }
+}
+
+/// Answers an HTTP request: `{"id", "status", "body"}`, or `{"id", "follow": [requests]}` for a
+/// stream of live events.
+///
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vena_respond(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: promised by the caller.
+    let Some(answer) = (unsafe { json_in(ptr, len) }) else { return -1 };
+    let Some(server) = BRIDGE.get().and_then(|bridge| bridge.server.get()) else { return -1 };
+    // Streams start tasks, which need to know their runtime.
+    let _runtime = BRIDGE.get().map(|bridge| bridge.runtime.enter());
+    server.told(answer);
+    0
+}
+
+/// After `vena_close` and the last `vena_respond`: lets the answers go out.
+#[unsafe(no_mangle)]
+pub extern "C" fn vena_hang_up() {
+    if let Some(bridge) = BRIDGE.get()
+        && let Some(server) = bridge.server.get()
+    {
+        bridge.runtime.block_on(server.finish());
+    }
 }
 
 /// Waits up to `timeout_ms` for a live event: its length, 0 for none, -1 when there are no more.
@@ -262,6 +330,9 @@ pub extern "C" fn vena_close() {
     let Some(bridge) = BRIDGE.get() else { return };
     let submitted =
         std::mem::take(&mut *bridge.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(server) = bridge.server.get() {
+        server.close();
+    }
     let close = async {
         bridge.engines.iter().for_each(|engine| engine.end_waits());
         submitted.join_all().await;

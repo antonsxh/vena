@@ -36,7 +36,7 @@ pub fn Offer.describe(o: Offer) -> str {
 
 /// `op` as the agent gets it. With several accounts it has to name the one that acts, among those
 /// that may do this at all.
-priv fn offered(offers: Vec<Offer>, op: Op) -> Option<Op> {
+pub fn offered(offers: Vec<Offer>, op: Op) -> Option<Op> {
     let able = [o.clone() for o in offers if o.has(op)]
     if able.is_empty() { return .None }
     let out = op.clone()
@@ -70,11 +70,15 @@ pub fn error_line(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}\n"
 }
 
+/// What came of an operation, as JSON. `account` names the one that acted, where there are several.
+pub fn outcome(r: Reply, account: str = "") -> str {
+    let out = if r.ok { r.data.clone() } else { "{\"error\":${r.error}}" }
+    if account.is_empty() || !out.starts_with("{") { out } else { with_field(out, "account", account) }
+}
+
 /// A tool's outcome. Failures are results too: the model is the one who can do something about them.
-/// `account` names the one that acted, where there are several.
 pub fn tool_result(r: Reply, account: str = "") -> str {
-    let outcome = if r.ok { r.data.clone() } else { "{\"error\":${r.error}}" }
-    let text = if account.is_empty() || !outcome.starts_with("{") { outcome } else { with_field(outcome, "account", account) }
+    let text = outcome(r, account)
     "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":${!r.ok}}"
 }
 
@@ -115,29 +119,46 @@ pub fn handle(offers: Vec<Offer>, line: str) -> Step {
     if method == "tools/list" { return .Answer(result_line(id, tools(offers))) }
     if method != "tools/call" { return .Answer(error_line(id, -32601, "no method `$method`")) }
     let name = text_at(params, "name")
-    let known = find_op(name)
-    let found: Option<Op> = .None
-    // The table also knows names with dashes, which are no tools.
-    if known is .Some(op) { if op.name == name { found = offered(offers, op) } }
-    let .Some(op) = found else { return .Answer(error_line(id, -32602, "no tool `$name`")) }
     let given = raw_at(params, "arguments")
-    let args = if given == "null" { "{}" } else { given }
-    try { check_args(op, args)? } catch {
-        Usage { message } => return .Answer(result_line(id, tool_result(Reply.failure("invalid_args", message)))),
+    match prepare(offers, name, if given == "null" { "{}" } else { given }) {
+        .Unknown => .Answer(error_line(id, -32602, "no tool `$name`")),
+        .Refused(message) => .Answer(result_line(id, tool_result(Reply.failure("invalid_args", message)))),
+        .Ready { args, policy } => .Run { id, op: name, args, policy },
     }
-    if offers.len() == 1 { return .Run { id, op: name, args, policy: offers[0].policy.clone() } }
+}
+
+/// A call as far as it can be judged before it is made.
+pub enum Call {
+    /// There is no such operation, or it is not offered; the caller is not told which.
+    Unknown
+    Refused { message: str }
+    Ready { args: str, policy: Policy }
+}
+
+/// Everything that asks for an operation from outside comes through here: over MCP and over HTTP.
+pub fn prepare(offers: Vec<Offer>, name: str, args: str) -> Call {
+    let found: Option<Op> = .None
+    // The table also knows names with dashes, which are for the command line.
+    if find_op(name) is .Some(op) { if op.name == name { found = offered(offers, op) } }
+    let .Some(op) = found else { return .Unknown }
+    // Exactly one value: the arguments become part of a request, and what followed them would, too.
+    let whole = args.trim()
+    if raw_text(cursor(whole)) != whole { return .Refused("the arguments are not one JSON object") }
+    try { check_args(op, args)? } catch { Usage { message } => return .Refused(message) }
+    if offers.len() == 1 { return .Ready { args: args.clone(), policy: offers[0].policy.clone() } }
     let account = text_at(cursor(args), "account")
     for o in offers {
-        // From here on the account is part of the limits, and no longer of what the agent sent.
-        if o.policy.account == account { return .Run { id, op: name, args: without_field(args, "account"), policy: o.policy.clone() } }
+        // From here on the account is part of the limits, and no longer of what the caller sent.
+        if o.policy.account == account { return .Ready { args: without_field(args, "account"), policy: o.policy.clone() } }
     }
-    .Answer(error_line(id, -32602, "no account `$account`"))
+    .Refused("there is no account `$account`")
 }
 
 /// What the command line allows, account by account.
-priv fn options(accounts: Vec<Account>, sections: Vec<Section>) -> Vec<Offer> needs { Bridge, std.sys.Fs } fails { Usage } {
+/// `command` is `mcp` or `serve`.
+pub fn options(command: str, accounts: Vec<Account>, sections: Vec<Section>) -> Vec<Offer> needs { Bridge, std.sys.Fs } fails { Usage } {
     let op = Op {
-        name: "mcp", help: "Serve agents over the Model Context Protocol.", effect: .Read
+        name: command.clone(), help: "Offer the operations to others.", effect: .Read
         params: [
             Param { name: "read_only", kind: .Flag, help: "Offer only tools that change nothing" },
             Param { name: "room", kind: .List, help: "Allow only this room" },
@@ -145,7 +166,7 @@ priv fn options(accounts: Vec<Account>, sections: Vec<Section>) -> Vec<Offer> ne
             Param { name: "verified_only", kind: .Flag, help: "Leave out messages whose sender is not proven" },
         ]
     }
-    let words = mcp_words(sections)?
+    let words = offer_words(command, sections)?
     let out: Vec<Offer> = []
     for i in 0..accounts.len() {
         let name = accounts[i].name.clone()
@@ -166,9 +187,9 @@ priv fn options(accounts: Vec<Account>, sections: Vec<Section>) -> Vec<Offer> ne
     out
 }
 
-/// The options of each account, without the word `mcp`. With several accounts an option that stands
+/// The options of each account, without the command itself. With several accounts an option that stands
 /// before the first of them could be meant for any, so it is refused: a limit must not get lost.
-pub fn mcp_words(sections: Vec<Section>) -> Vec<Vec<str>> fails { Usage } {
+pub fn offer_words(command: str, sections: Vec<Section>) -> Vec<Vec<str>> fails { Usage } {
     let named: u64 = sections.len() - 1
     let out: Vec<Vec<str>> = []
     let first: Vec<str> = []
@@ -176,8 +197,8 @@ pub fn mcp_words(sections: Vec<Section>) -> Vec<Vec<str>> fails { Usage } {
     for i in 0..sections.len() {
         let mine: Vec<str> = []
         for word in sections[i].words {
-            if !seen && word == "mcp" {
-                if named > 1 && i > 0 { fail Usage { message: "name the accounts after `mcp`, each followed by its own options" } }
+            if !seen && word == command {
+                if named > 1 && i > 0 { fail Usage { message: "name the accounts after `$command`, each followed by its own options" } }
                 seen = true
             } else { mine.push(word.clone()) }
         }
@@ -217,7 +238,7 @@ priv fn write_line(out: std.sync.Mutex<u8>, line: str) needs { std.sys.Stdio } {
 }
 
 pub fn serve_mcp(accounts: Vec<Account>, sections: Vec<Section>) -> u8 needs { Bridge, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage } {
-    let offers = options(accounts, sections)?
+    let offers = options("mcp", accounts, sections)?
     let several = offers.len() > 1
     if several {
         // Seen in the client's log: a limit given to the wrong account shows here.

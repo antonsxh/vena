@@ -15,12 +15,13 @@
   <img alt="Status: early" src="https://img.shields.io/badge/status-early-ff5a5f?labelColor=14070b">
 </p>
 
-One program, three ways in:
+One program, four ways in:
 
 | | | |
 |---|---|---|
 | **`vena send`** | The command line | Plain arguments in, JSON out, exit codes a script can branch on |
 | **`vena mcp`** | For agents | The same operations as tools for Claude Code and any other MCP client |
+| **`vena serve`** | For services | The same operations over HTTP, for Grafana, Home Assistant and the like |
 | **`vena tui`** | For you | Rooms and chat, right in the terminal |
 
 <p align="center">
@@ -130,6 +131,34 @@ claude mcp add matrix -- vena mcp
 
 Logging in, logging out, recovery keys, verification and the choice of who gets keys are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
 
+## Over HTTP
+
+`vena serve` lets other programs use encrypted rooms without encrypting anything themselves:
+
+```sh
+vena serve --room "Alerts"        # http://127.0.0.1:8420, for this room only
+
+curl http://127.0.0.1:8420/v1/send \
+  -H "Authorization: Bearer $(cat ~/.local/share/vena/serve.token)" \
+  -H "Content-Type: application/json" \
+  -d '{"room": "Alerts", "body": "**Disk full** on db1"}'
+```
+
+| | |
+|---|---|
+| `POST /v1/OPERATION` | Any operation that MCP offers, with the same arguments as JSON. The answer is the operation's data, or `{"error": {"code", "message", ...}}` with a fitting status |
+| `GET /v1/events` | Live events as Server-Sent Events, for all rooms allowed or one: `?room=!id:server`. With several accounts, `?account=NAME` picks one |
+| `GET /v1/openapi.json` | All of it as OpenAPI 3.1, for generating clients |
+| `POST /mcp` | MCP over HTTP (Streamable HTTP), for agents on the same terms as `vena mcp` |
+
+- **Limits** are those of `vena mcp`: `--read-only`, `--room`, `--files`, `--verified-only`, each for the account it follows. Logging in, recovery keys and verification are never offered.
+- **The token** is made the first time and kept in `serve.token` in the account's folder, readable only by you, or comes from `VENA_SERVE_TOKEN` (16 characters or more). Every request needs it, also from this computer. Whoever has it can do everything the limits leave open: read the allowed rooms and write in your name. Delete the file and restart to change it.
+- **Only this computer** can connect, unless `--listen 0.0.0.0:8420` says otherwise. Requests for another host name are refused, so name the ones you use: `--host vena` for a container called `vena`, `--host matrix.example.org` behind a proxy.
+- **There is no HTTPS** in Vena. For access from outside, put a proxy such as Caddy or nginx in front of it; without one, the token and your messages cross the network readable.
+- Bodies may have 1 MiB, and 128 event streams and `wait` calls can be open at once. A stream that falls 1024 events behind is closed; connect again and read `messages`.
+
+Of the MCP transport, sessions, streams started by the server and batches are left out: Vena answers each message with one JSON document, which the specification allows. It is tested with requests written for the purpose, not with every client.
+
 ## In the terminal
 
 Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a message, and then one key does the rest:
@@ -193,7 +222,7 @@ A message in an encrypted room that cannot be traced to a verified device of its
 | `wrong_sender` | The device belongs to somebody else |
 | `unproven` | Its key came from the key backup or was passed on. Usual for old messages after `recover`, and only a small mark in the TUI |
 
-An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven`, true or false, on each of them.
+An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven` on each of them: false for whatever would be marked, for reactions, and for everything in rooms without encryption.
 
 ## Several accounts
 
@@ -206,7 +235,7 @@ vena tui --account default --account work    # both in one window; Ctrl-O change
 
 `default` is the main account, the one you use without `--account`. `NAME=FOLDER` names one that is kept elsewhere, such as in a folder you used with `--home`.
 
-An MCP server can serve several, too. Every tool then needs an `account`, every answer names the one it is from, and limits hold for the account they follow:
+`vena mcp` and `vena serve` can serve several, too. Every tool then needs an `account`, every answer names the one it is from, and limits hold for the account they follow:
 
 ```sh
 claude mcp add matrix -- vena mcp --account default --read-only --account work --room "#builds:work.example"
@@ -225,13 +254,14 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and fu
 | | |
 |---|---|
 | `src/spec.blood` | The operations. Command line, help, `schema` and MCP tools are all read from here |
-| `src/main.blood`, `src/mcp.blood`, `src/tui.blood` | The three ways in |
+| `src/main.blood`, `src/mcp.blood`, `src/serve.blood`, `src/tui.blood` | The four ways in |
 | `src/words.blood`, `src/shown.blood` | The two languages, and messages in words |
 | `src/accounts.blood`, `src/desk.blood` | Several accounts, and how the TUI holds them |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
 | `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |
 | `rust/src/packs.rs` | Stickers and custom emoji |
 | `rust/src/trust.rs` | Who wrote a message, and how sure that is |
+| `rust/src/serve.rs` | Sockets, token and limits of `vena serve` |
 | `rust/src/host.rs` | Sharing one account between processes |
 
 ## Tests
