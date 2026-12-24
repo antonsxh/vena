@@ -2,13 +2,118 @@
 
 use serde_json::{Map, Value, json};
 
+/// The poll field of an event, under its stable or its older name.
+fn poll<'a>(content: &'a Value, part: &str) -> Option<&'a Value> {
+    content
+        .get(format!("m.poll.{part}"))
+        .or_else(|| content.get(format!("org.matrix.msc3381.poll.{part}")))
+}
+
+fn poll_text(v: &Value) -> Option<&str> {
+    let stable = v.pointer("/m.text/0/body").and_then(Value::as_str);
+    stable.or_else(|| v["org.matrix.msc1767.text"].as_str()).or_else(|| v["body"].as_str())
+}
+
+/// The question and answers of a poll's first event, or nothing when it is not one.
+fn poll_start(content: &Value) -> Option<(String, Value)> {
+    let start = poll(content, "start")?;
+    // Newer polls put the text into the question, one level down.
+    let question = &start["question"];
+    let question = poll_text(question).or_else(|| poll_text(&question["m.text"]))?;
+    let answers: Vec<Value> = start["answers"]
+        .as_array()?
+        .iter()
+        .take(20)
+        .filter_map(|a| {
+            let id = a["id"].as_str().or_else(|| a["m.id"].as_str())?;
+            Some(json!({ "id": id, "text": poll_text(a)? }))
+        })
+        .collect();
+    let max = start["max_selections"].as_u64().unwrap_or(1).max(1);
+    let open = start["kind"].as_str().is_some_and(|kind| !kind.ends_with("undisclosed"));
+    Some((question.to_owned(), json!({ "answers": answers, "max": max, "disclosed": open })))
+}
+
+/// Counts a poll from its first event and everything that refers to it: the last vote of each
+/// person counts, cast before the end, with no more choices than allowed.
+pub fn tally(start: &Value, related: &[Value], me: &str) -> Option<Value> {
+    let (question, mut out) = poll_start(start.get("content")?)?;
+    let ts = |e: &Value| e["origin_server_ts"].as_u64().unwrap_or(0);
+    // Only whoever asked can end it here; moderators may too, but their power is not known.
+    let end = related
+        .iter()
+        .filter(|e| poll(&e["content"], "end").is_some() && e["sender"] == start["sender"])
+        .map(ts)
+        .min();
+    let mut votes: std::collections::BTreeMap<&str, (u64, Vec<&str>)> = Default::default();
+    let max = out["max"].as_u64().unwrap_or(1) as usize;
+    let known: Vec<String> = out["answers"]
+        .as_array()?
+        .iter()
+        .filter_map(|a| a["id"].as_str().map(ToOwned::to_owned))
+        .collect();
+    for event in related {
+        let Some(vote) = poll(&event["content"], "response") else { continue };
+        let Some(sender) = event["sender"].as_str() else { continue };
+        if end.is_some_and(|end| ts(event) > end) {
+            continue;
+        }
+        let answers = vote["answers"].as_array().or_else(|| vote.as_array());
+        let mut chosen: Vec<&str> = Vec::new();
+        for id in answers.into_iter().flatten().filter_map(Value::as_str) {
+            if known.iter().any(|k| k == id) && !chosen.contains(&id) && chosen.len() < max {
+                chosen.push(id);
+            }
+        }
+        let last = votes.entry(sender).or_default();
+        if ts(event) >= last.0 {
+            *last = (ts(event), chosen);
+        }
+    }
+    let count = |id: &str| votes.values().filter(|(_, chosen)| chosen.contains(&id)).count();
+    let mine = votes.get(me).map(|(_, chosen)| chosen.clone()).unwrap_or_default();
+    let hidden = out["disclosed"] == json!(false) && end.is_none();
+    for answer in out["answers"].as_array_mut()? {
+        let id = answer["id"].as_str().unwrap_or_default().to_owned();
+        // A secret poll shows its counts once it is over.
+        if !hidden {
+            answer["votes"] = json!(count(&id));
+        }
+        if mine.contains(&id.as_str()) {
+            answer["mine"] = json!(true);
+        }
+    }
+    out["question"] = json!(question);
+    out["voters"] = json!(votes.values().filter(|(_, chosen)| !chosen.is_empty()).count());
+    out["ended"] = json!(end.is_some());
+    Some(out)
+}
+
 /// What one timeline event means to a reader.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Message(Value),
-    Edit { target: String, sender: String, body: String, event_id: String },
-    Reaction { target: String, sender: String, key: String, event_id: String },
-    Redaction { target: String, sender: String },
+    Edit {
+        target: String,
+        sender: String,
+        body: String,
+        event_id: String,
+    },
+    Reaction {
+        target: String,
+        sender: String,
+        key: String,
+        event_id: String,
+    },
+    Redaction {
+        target: String,
+        sender: String,
+    },
+    /// A vote in a poll, or its end.
+    Poll {
+        target: String,
+        sender: String,
+    },
 }
 
 fn text<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
@@ -78,6 +183,11 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         });
     }
 
+    if poll(content, "response").is_some() || poll(content, "end").is_some() {
+        return Some(Item::Poll { target: target?.into(), sender: sender.into() });
+    }
+    let asked = if kind.contains("poll.start") { poll_start(content) } else { None };
+
     let mut out = Map::new();
     out.insert("event_id".into(), json!(event_id));
     out.insert("sender".into(), json!(sender));
@@ -87,6 +197,9 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
             let msgtype = text(content, "/msgtype")?;
             (msgtype.strip_prefix("m.").unwrap_or(msgtype).to_owned(), text(content, "/body")?)
         }
+        _ if asked.is_some() => {
+            ("poll".to_owned(), asked.as_ref().map(|(q, _)| q.as_str()).unwrap_or(""))
+        }
         "m.sticker" => ("sticker".to_owned(), text(content, "/body").unwrap_or("")),
         "m.room.encrypted" => ("undecryptable".to_owned(), ""),
         _ => return None,
@@ -95,6 +208,9 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     let body = if reply_to.is_some() { strip_reply_fallback(body) } else { body };
     out.insert("type".into(), json!(label));
     out.insert("body".into(), json!(body));
+    if let Some((_, answers)) = &asked {
+        out.insert("poll".into(), answers.clone());
+    }
     if sender == me {
         out.insert("own".into(), json!(true));
     } else if mentions(content, body, me) {
@@ -169,7 +285,7 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
             Item::Redaction { target, .. } => {
                 messages.retain(|m| m["event_id"] != target.as_str());
             }
-            Item::Message(_) => {}
+            Item::Message(_) | Item::Poll { .. } => {}
         }
     }
     messages
@@ -185,6 +301,9 @@ pub fn live(item: Item, room_id: &str, room_name: &str) -> Value {
         Item::Reaction { target, sender, key, event_id } => json!({
             "type": "reaction", "target": target, "sender": sender, "key": key, "event_id": event_id
         }),
+        Item::Poll { target, sender } => {
+            json!({ "type": "vote", "target": target, "sender": sender })
+        }
         Item::Redaction { target, sender } => {
             json!({ "type": "redaction", "target": target, "sender": sender })
         }
@@ -321,6 +440,79 @@ mod tests {
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$2"}});
         let got = &fold(&[threaded], ME)[0];
         assert_eq!((&got["thread"], got.get("reply_to")), (&json!("$1"), None));
+    }
+
+    fn ask(kind: &str, max: u64) -> Value {
+        json!({"type": "org.matrix.msc3381.poll.start", "event_id": "$p", "sender": "@a:hs",
+            "origin_server_ts": 1, "content": {"org.matrix.msc3381.poll.start": {
+            "question": {"org.matrix.msc1767.text": "Lunch?"}, "max_selections": max,
+            "kind": format!("org.matrix.msc3381.poll.{kind}"), "answers": [
+                {"id": "x", "org.matrix.msc1767.text": "Soup"},
+                {"id": "y", "org.matrix.msc1767.text": "Salad"}]}}})
+    }
+
+    fn vote(sender: &str, ts: u64, ids: &[&str]) -> Value {
+        json!({"type": "org.matrix.msc3381.poll.response", "event_id": format!("$v{ts}"),
+            "sender": sender, "origin_server_ts": ts, "content": {
+            "m.relates_to": {"rel_type": "m.reference", "event_id": "$p"},
+            "org.matrix.msc3381.poll.response": {"answers": ids}}})
+    }
+
+    fn end(sender: &str, ts: u64) -> Value {
+        json!({"type": "org.matrix.msc3381.poll.end", "event_id": "$e", "sender": sender,
+            "origin_server_ts": ts, "content": {"org.matrix.msc3381.poll.end": {},
+            "m.relates_to": {"rel_type": "m.reference", "event_id": "$p"}}})
+    }
+
+    fn counts(tally: &Value) -> Vec<Option<u64>> {
+        tally["answers"].as_array().unwrap().iter().map(|a| a["votes"].as_u64()).collect()
+    }
+
+    #[test]
+    fn a_poll_reads_as_a_message() {
+        let got = &fold(&[ask("disclosed", 1), vote(ME, 2, &["x"])], ME)[..];
+        assert_eq!(got.len(), 1);
+        assert_eq!((&got[0]["type"], &got[0]["body"]), (&json!("poll"), &json!("Lunch?")));
+        assert_eq!(got[0]["poll"]["answers"][1], json!({"id": "y", "text": "Salad"}));
+    }
+
+    #[test]
+    fn the_last_vote_of_each_person_counts() {
+        let events = [
+            vote("@b:hs", 5, &["y"]),
+            vote("@b:hs", 3, &["x"]),
+            vote(ME, 4, &["x", "y"]),
+            vote("@c:hs", 6, &["nonsense"]),
+            vote("@d:hs", 2, &["x"]),
+            vote("@d:hs", 7, &[]),
+        ];
+        let got = tally(&ask("disclosed", 1), &events, ME).unwrap();
+        assert_eq!(counts(&got), [Some(1), Some(1)]);
+        assert_eq!((&got["voters"], &got["answers"][0]["mine"]), (&json!(2), &json!(true)));
+    }
+
+    #[test]
+    fn only_the_asker_ends_a_poll_and_late_votes_do_not_count() {
+        let events = [
+            vote("@b:hs", 2, &["x"]),
+            end("@b:hs", 3),
+            vote("@c:hs", 4, &["x"]),
+            end("@a:hs", 5),
+            vote("@d:hs", 6, &["x"]),
+        ];
+        let got = tally(&ask("disclosed", 1), &events, ME).unwrap();
+        assert_eq!((counts(&got), &got["ended"]), (vec![Some(2), Some(0)], &json!(true)));
+    }
+
+    #[test]
+    fn a_secret_poll_hides_its_counts_until_the_end() {
+        let events = [vote("@b:hs", 2, &["x"])];
+        assert_eq!(counts(&tally(&ask("undisclosed", 1), &events, ME).unwrap()), [None, None]);
+        let events = [vote("@b:hs", 2, &["x"]), end("@a:hs", 3)];
+        assert_eq!(
+            counts(&tally(&ask("undisclosed", 1), &events, ME).unwrap()),
+            [Some(1), Some(0)]
+        );
     }
 
     #[test]

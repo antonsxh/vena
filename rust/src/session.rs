@@ -9,17 +9,30 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use matrix_sdk::{
-    Client, Room, SqliteStoreConfig,
-    authentication::matrix::MatrixSession,
+    AuthSession, Client, Room, SqliteStoreConfig,
+    authentication::{
+        matrix::MatrixSession,
+        oauth::{
+            ClientRegistrationData, OAuthSession,
+            registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
+        },
+    },
     config::{RequestConfig, SyncSettings},
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
         api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
+        events::StateEventType,
         push::Action,
+        serde::Raw,
+    },
+    sliding_sync::{
+        SlidingSync, SlidingSyncList, SlidingSyncListLoadingState, SlidingSyncMode, Version,
+        VersionBuilder,
     },
     store::RoomLoadSettings,
-    sync::SyncResponse,
+    sync::RoomUpdates,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +58,42 @@ struct Saved {
     store: String,
     /// The key of the databases, as hex.
     store_key: String,
-    session: MatrixSession,
+    /// Whether the server offered sliding sync at login. The stores remember where a sync stopped,
+    /// so an account keeps to the kind it began with.
+    #[serde(default)]
+    sliding: bool,
+    /// One of the two, by how the account logged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<MatrixSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth: Option<OAuthSession>,
+}
+
+impl Saved {
+    fn read(data_dir: &Path) -> Result<Option<Self>, OpError> {
+        match std::fs::read_to_string(session_file(data_dir)) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| OpError::new("internal", format!("session.json is damaged: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn with_session_of(mut self, client: &Client) -> Self {
+        (self.session, self.oauth) = match client.session() {
+            Some(AuthSession::Matrix(session)) => (Some(session), None),
+            Some(AuthSession::OAuth(session)) => (None, Some(*session)),
+            _ => (None, None),
+        };
+        self
+    }
+
+    fn write(&self, data_dir: &Path) -> Result<(), OpError> {
+        let text =
+            serde_json::to_vec_pretty(self).map_err(|e| OpError::new("internal", e.to_string()))?;
+        Ok(write_private(&session_file(data_dir), &text)?)
+    }
 }
 
 #[derive(Clone)]
@@ -79,11 +127,11 @@ impl Activity {
         }
     }
 
-    async fn note(&self, client: &Client, response: &SyncResponse) {
+    async fn note(&self, client: &Client, rooms: &RoomUpdates) {
         let bytes = {
             let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
-            for (room_id, update) in &response.rooms.joined {
+            for (room_id, update) in &rooms.joined {
                 let newest = update.timeline.events.iter().filter_map(|event| {
                     let raw = event.raw().deserialize_as_unchecked::<Value>().ok()?;
                     let said =
@@ -106,9 +154,14 @@ impl Activity {
 }
 
 pub enum Credentials {
-    Password { user: String, password: String },
+    Password {
+        user: String,
+        password: String,
+    },
     Token(String),
     Sso,
+    /// Shows a code to confirm in a browser on any device.
+    OAuth,
 }
 
 /// 32 random bytes as hex.
@@ -141,7 +194,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(temporary, path)
 }
 
-async fn build(homeserver: &str, store: &Path, store_key: &str) -> Result<Client, OpError> {
+async fn build(
+    homeserver: &str,
+    store: &Path,
+    store_key: &str,
+    sync: VersionBuilder,
+) -> Result<Client, OpError> {
     // A key and not a passphrase: stretching one took over a second in every process.
     let key = from_hex(store_key)
         .ok_or_else(|| OpError::new("internal", "the database key in session.json is damaged"))?;
@@ -157,6 +215,8 @@ async fn build(homeserver: &str, store: &Path, store_key: &str) -> Result<Client
         .sqlite_store_with_config_and_cache_path(store, None::<&Path>)
         .user_agent(concat!("vena/", env!("CARGO_PKG_VERSION")))
         .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
+        .sliding_sync_version_builder(sync)
+        .handle_refresh_tokens()
         .with_encryption_settings(EncryptionSettings {
             auto_enable_cross_signing: true,
             backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
@@ -177,16 +237,18 @@ impl Session {
         data_dir: &Path,
         events: broadcast::Sender<Arc<Value>>,
     ) -> Result<Option<Arc<Self>>, OpError> {
-        let text = match std::fs::read_to_string(session_file(data_dir)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let saved: Saved = serde_json::from_str(&text)
-            .map_err(|e| OpError::new("internal", format!("session.json is damaged: {e}")))?;
-        let client =
-            build(&saved.homeserver, &data_dir.join(&saved.store), &saved.store_key).await?;
-        client.matrix_auth().restore_session(saved.session, RoomLoadSettings::default()).await?;
+        let Some(saved) = Saved::read(data_dir)? else { return Ok(None) };
+        let sync = if saved.sliding { VersionBuilder::Unstable } else { VersionBuilder::None };
+        let store = data_dir.join(&saved.store);
+        let client = build(&saved.homeserver, &store, &saved.store_key, sync).await?;
+        keep_tokens(&client, data_dir)?;
+        if let Some(session) = saved.oauth {
+            client.oauth().restore_session(session, RoomLoadSettings::default()).await?;
+        } else if let Some(session) = saved.session {
+            client.matrix_auth().restore_session(session, RoomLoadSettings::default()).await?;
+        } else {
+            return Err(OpError::new("internal", "session.json holds no session"));
+        }
         Ok(Some(Self::run(client, events)))
     }
 
@@ -195,6 +257,7 @@ impl Session {
         homeserver: &str,
         credentials: Credentials,
         device_name: &str,
+        classic: bool,
         events: broadcast::Sender<Arc<Value>>,
     ) -> Result<Arc<Self>, OpError> {
         let store_key = random_hex()?;
@@ -202,8 +265,16 @@ impl Session {
         let store = format!("store-{}", &random_hex()?[..12]);
         let folder = data_dir.join(&store);
         let result = async {
-            let client = build(homeserver, &folder, &store_key).await?;
+            let discover = if classic { VersionBuilder::None } else { VersionBuilder::Discover };
+            let client = match build(homeserver, &folder, &store_key, discover).await {
+                Ok(client) => client,
+                // Not every server has it, and the classic sync works everywhere.
+                Err(_) => build(homeserver, &folder, &store_key, VersionBuilder::None).await?,
+            };
             let auth = client.matrix_auth();
+            if matches!(credentials, Credentials::Password { .. }) {
+                needs_password_login(&client).await?;
+            }
             match &credentials {
                 Credentials::Password { user, password } => {
                     auth.login_username(user, password)
@@ -214,25 +285,31 @@ impl Session {
                     auth.login_token(token).initial_device_display_name(device_name).await?;
                 }
                 Credentials::Sso => {
+                    let events = events.clone();
                     auth.login_sso(|url| async move {
-                        eprintln!("Open this address in a browser on this computer:\n{url}");
+                        let _ = events
+                            .send(Arc::new(json!({ "type": "login", "kind": "sso", "url": url })));
                         Ok(())
                     })
                     .initial_device_display_name(device_name)
                     .await?;
                 }
+                Credentials::OAuth => oauth_login(&client, &events).await?,
             }
-            let session =
-                auth.session().ok_or_else(|| OpError::new("internal", "login left no session"))?;
             let saved = Saved {
                 homeserver: client.homeserver().to_string(),
                 store: store.clone(),
                 store_key: store_key.clone(),
-                session,
+                sliding: !matches!(client.sliding_sync_version(), Version::None),
+                session: None,
+                oauth: None,
             };
-            let text = serde_json::to_vec_pretty(&saved)
-                .map_err(|e| OpError::new("internal", e.to_string()))?;
-            write_private(&session_file(data_dir), &text)?;
+            let saved = saved.with_session_of(&client);
+            if saved.session.is_none() && saved.oauth.is_none() {
+                return Err(OpError::new("internal", "login left no session"));
+            }
+            saved.write(data_dir)?;
+            keep_tokens(&client, data_dir)?;
             Ok(client)
         }
         .await;
@@ -248,12 +325,12 @@ impl Session {
     /// Ends the session on the server, unless `local`, and removes what is stored here.
     pub async fn logout(&self, data_dir: &Path, local: bool) -> Result<(), OpError> {
         if !local {
-            self.client.matrix_auth().logout().await?;
+            self.client.logout().await?;
         }
         self.stop().await;
-        let text = std::fs::read_to_string(session_file(data_dir))?;
+        let saved = Saved::read(data_dir);
         std::fs::remove_file(session_file(data_dir))?;
-        if let Ok(saved) = serde_json::from_str::<Saved>(&text)
+        if let Ok(Some(saved)) = saved
             && saved.store.starts_with("store-")
             && !saved.store.contains(['/', '.'])
         {
@@ -308,6 +385,164 @@ impl Session {
     }
 }
 
+/// Says what to do instead where the server takes no passwords.
+async fn needs_password_login(client: &Client) -> Result<(), OpError> {
+    let types = match client.matrix_auth().get_login_types().await.map_err(OpError::from) {
+        Ok(answer) => answer.flows,
+        // Gone altogether, on a server that leaves accounts to another service.
+        Err(error) if error.code == "not_found" => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if types.iter().any(|flow| flow.login_type() == "m.login.password") {
+        return Ok(());
+    }
+    let error = OpError::new("invalid_args", "this server takes no passwords from other programs");
+    let sso = types.iter().any(|flow| flow.login_type() == "m.login.sso");
+    Err(if client.oauth().server_metadata().await.is_ok() {
+        error.hint("log in with `--oauth`, and confirm in a browser on any device")
+    } else if sso {
+        error.hint("log in with `--sso`, through a browser on this computer")
+    } else {
+        error
+    })
+}
+
+async fn oauth_login(
+    client: &Client,
+    events: &broadcast::Sender<Arc<Value>>,
+) -> Result<(), OpError> {
+    let failed = |e: &dyn std::error::Error| {
+        OpError::new("forbidden", format!("the login was not completed: {}", chain(e)))
+    };
+    let home = "https://github.com/antonsxh/vena".parse();
+    let home = home.map_err(|_| OpError::new("internal", "the client address is no URL"))?;
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::DeviceCode],
+        Localized::new(home, []),
+    );
+    metadata.client_name = Some(Localized::new("Vena".to_owned(), []));
+    let metadata = Raw::new(&metadata).map_err(|e| OpError::new("internal", e.to_string()))?;
+    let registration = ClientRegistrationData::new(metadata);
+    let login = client.oauth().login_with_device_code(None, Some(registration), None).await;
+    let login = login.map_err(|e| {
+        failed(&e).hint("without device codes on the server, `--sso` may work, or a password")
+    })?;
+    // The complete address carries the code already.
+    let url = login.verification_uri_complete().unwrap_or(login.verification_uri());
+    let step = json!({
+        "type": "login", "kind": "oauth", "url": url, "code": login.user_code(),
+        "qr": crate::verify::modules(url.as_str().as_bytes()),
+    });
+    let _ = events.send(Arc::new(step));
+    login.finish().await.map_err(|e| failed(&e))
+}
+
+/// Writes renewed tokens down before they are used: the server forgets the old ones, so a crash in
+/// between would end the login.
+fn keep_tokens(client: &Client, data_dir: &Path) -> Result<(), OpError> {
+    let (load, save) = (data_dir.to_owned(), data_dir.to_owned());
+    client.set_session_callbacks(
+        Box::new(move |_| {
+            let saved = Saved::read(&load).map_err(|e| e.message)?.ok_or("logged out")?;
+            let tokens = saved.oauth.map(|s| s.user.tokens).or(saved.session.map(|s| s.tokens));
+            Ok(tokens.ok_or("no session")?)
+        }),
+        Box::new(move |client| {
+            let saved = Saved::read(&save).map_err(|e| e.message)?.ok_or("logged out")?;
+            Ok(saved.with_session_of(&client).write(&save).map_err(|e| e.message)?)
+        }),
+    )?;
+    Ok(())
+}
+
+/// Where the updates come from.
+enum Source {
+    Classic,
+    Sliding {
+        sync: Box<SlidingSync>,
+        updates: broadcast::Receiver<RoomUpdates>,
+        all: SlidingSyncList,
+    },
+}
+
+/// What a room has to bring along for the operations to work without asking again.
+const STATE: &[(StateEventType, &str)] = &[
+    (StateEventType::RoomCreate, ""),
+    (StateEventType::RoomName, ""),
+    (StateEventType::RoomTopic, ""),
+    (StateEventType::RoomAvatar, ""),
+    (StateEventType::RoomCanonicalAlias, ""),
+    (StateEventType::RoomEncryption, ""),
+    (StateEventType::RoomHistoryVisibility, ""),
+    (StateEventType::RoomJoinRules, ""),
+    (StateEventType::RoomPinnedEvents, ""),
+    (StateEventType::RoomPowerLevels, ""),
+    (StateEventType::RoomTombstone, ""),
+    (StateEventType::MemberHints, ""),
+    (StateEventType::SpaceChild, "*"),
+    (StateEventType::RoomMember, "$LAZY"),
+    (StateEventType::RoomMember, "$ME"),
+];
+
+impl Source {
+    async fn new(client: &Client) -> Result<Self, OpError> {
+        if matches!(client.sliding_sync_version(), Version::None) {
+            return Ok(Self::Classic);
+        }
+        let list = SlidingSyncList::builder("all")
+            .sync_mode(SlidingSyncMode::new_growing(50))
+            .timeline_limit(20)
+            .required_state(STATE.iter().map(|(k, v)| (k.clone(), (*v).to_owned())).collect());
+        let updates = client.subscribe_to_all_room_updates();
+        let sync = client
+            .sliding_sync("vena")
+            .map_err(|e| OpError::new("internal", e.to_string()))?
+            .with_all_extensions()
+            // The next process goes on where this one stopped.
+            .share_pos()
+            .poll_timeout(LONG_POLL)
+            .add_list(list)
+            .build()
+            .await?;
+        let all = sync.on_list("all", |list| std::future::ready(list.clone())).await;
+        let all = all.ok_or_else(|| OpError::new("internal", "the room list is missing"))?;
+        Ok(Self::Sliding { sync: Box::new(sync), updates, all })
+    }
+
+    /// One round: what changed, and whether everything is there now.
+    async fn next(
+        &mut self,
+        client: &Client,
+        first: bool,
+    ) -> Result<(Vec<RoomUpdates>, bool), OpError> {
+        match self {
+            Self::Classic => {
+                let wait = if first { Duration::ZERO } else { LONG_POLL };
+                let settings = SyncSettings::new()
+                    .timeout(wait)
+                    .filter(Filter::FilterDefinition(FilterDefinition::with_lazy_loading()));
+                Ok((vec![client.sync_once(settings).await?.rooms], true))
+            }
+            Self::Sliding { sync, updates, all } => {
+                {
+                    let mut rounds = std::pin::pin!(sync.sync());
+                    rounds.next().await.ok_or_else(OpError::closing)??;
+                }
+                let mut changed = Vec::new();
+                loop {
+                    match updates.try_recv() {
+                        Ok(update) => changed.push(update),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                Ok((changed, matches!(all.state(), SlidingSyncListLoadingState::FullyLoaded)))
+            }
+        }
+    }
+}
+
 async fn keep_synced(
     client: Client,
     me: String,
@@ -322,24 +557,41 @@ async fn keep_synced(
     let mut first = true;
     let mut pause = Duration::from_secs(1);
     let mut announced_invites = HashSet::new();
+    let mut source = match Source::new(&client).await {
+        Ok(source) => source,
+        Err(error) => {
+            state.send_replace(Sync::Failed(error));
+            return;
+        }
+    };
     loop {
-        let wait = if first { Duration::ZERO } else { LONG_POLL };
-        let settings = SyncSettings::new()
-            .timeout(wait)
-            .filter(Filter::FilterDefinition(FilterDefinition::with_lazy_loading()));
-        match client.sync_once(settings).await {
-            Ok(response) => {
-                activity.note(&client, &response).await;
-                if news {
-                    publish(&client, &me, &response, &events, &mut announced_invites).await;
+        match source.next(&client, first).await {
+            Ok((changed, complete)) => {
+                for rooms in &changed {
+                    activity.note(&client, rooms).await;
+                    if news {
+                        publish(&client, &me, rooms, &events, &mut announced_invites).await;
+                    }
                 }
-                news = true;
-                first = false;
                 pause = Duration::from_secs(1);
-                state.send_replace(Sync::Ready);
+                // A returning account knows its rooms; a new one waits until all have arrived.
+                if complete || news {
+                    if first {
+                        remember_synced(&client).await;
+                    }
+                    first = false;
+                    news = true;
+                    state.send_replace(Sync::Ready);
+                }
             }
             Err(error) => {
-                let error = OpError::from(error);
+                if error.message.contains("M_UNKNOWN_POS") {
+                    // The server forgot this sync and starts over: with rooms we know, so nothing
+                    // of what comes now is news, and what was missed is for the reader to fetch.
+                    news = false;
+                    let _ = events.send(Arc::new(json!({ "type": "gap" })));
+                    continue;
+                }
                 let fatal = error.code == "not_logged_in";
                 let _ = events
                     .send(Arc::new(json!({ "type": "sync_error", "error": error.to_json() })));
@@ -357,19 +609,24 @@ async fn keep_synced(
     }
 }
 
+const SYNCED: &[u8] = b"vena.synced";
+
+async fn remember_synced(client: &Client) {
+    let _ = client.state_store().set_custom_value_no_read(SYNCED, b"1".to_vec()).await;
+}
+
 async fn has_synced_before(client: &Client) -> bool {
-    let key = matrix_sdk::store::StateStoreDataKey::SyncToken;
-    matches!(client.state_store().get_kv_data(key).await, Ok(Some(_)))
+    matches!(client.state_store().get_custom_value(SYNCED).await, Ok(Some(_)))
 }
 
 async fn publish(
     client: &Client,
     me: &str,
-    response: &SyncResponse,
+    rooms: &RoomUpdates,
     events: &broadcast::Sender<Arc<Value>>,
     announced: &mut HashSet<String>,
 ) {
-    for (room_id, update) in &response.rooms.joined {
+    for (room_id, update) in &rooms.joined {
         let Some(room) = client.get_room(room_id) else { continue };
         let name = room_name(&room).await;
         if update.timeline.limited {
@@ -390,7 +647,7 @@ async fn publish(
             }
         }
     }
-    for room_id in response.rooms.invited.keys() {
+    for room_id in rooms.invited.keys() {
         if let Some(room) = client.get_room(room_id)
             && announced.insert(room_id.to_string())
         {
@@ -402,7 +659,7 @@ async fn publish(
             let _ = events.send(Arc::new(event));
         }
     }
-    for room_id in response.rooms.left.keys().chain(response.rooms.joined.keys()) {
+    for room_id in rooms.left.keys().chain(rooms.joined.keys()) {
         announced.remove(room_id.as_str());
     }
 }

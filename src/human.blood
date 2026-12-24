@@ -39,7 +39,22 @@ pub fn body_of(m: std.json.Cursor) -> str {
         let name = text_at(file, "filename")
         return if body == name || body.is_empty() { "[$kind: $name]" } else { "[$kind: $name] $body" }
     }
+    let poll = m.get_field("poll") ?? .None
+    if poll is .Some(p) { return poll_text(body, p) }
     if kind == "emote" { "* $body" } else { body }
+}
+
+/// A poll in lines: the question, then each answer with its number and votes.
+pub fn poll_text(question: str, p: std.json.Cursor) -> str {
+    let out = "Poll: $question${if flag_at(p, "ended") { " (ended)" } else { "" }}"
+    let n: u64 = 0
+    for text in list_at(p, "answers") {
+        let a = cursor(text)
+        n += 1
+        let votes = if raw_at(a, "votes") == "null" { "" } else { "  ${number_at(a, "votes")}" }
+        out.push("\n  $n. ${text_at(a, "text")}$votes${if flag_at(a, "mine") { "  (you)" } else { "" }}")
+    }
+    out
 }
 
 pub fn message_line(m: std.json.Cursor, n: Now) -> str {
@@ -106,6 +121,10 @@ pub fn describe(op: str, data: str, n: Now) -> str {
             for m in list_at(room, "messages") { out.push("  ${message_line(cursor(m), n)}") }
         }
         return if out.is_empty() { "Nothing unread.\n" } else { out }
+    }
+    if op == "poll_results" || op == "vote" || op == "end_poll" {
+        let poll = cursor(raw_at(c, "poll"))
+        return "${safe(poll_text(text_at(poll, "question"), poll))}\n"
     }
     if op == "devices" {
         for d in list_at(c, "devices") { out.push("${device_line(cursor(d), n)}\n") }

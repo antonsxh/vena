@@ -16,10 +16,16 @@ priv fn answer_flow(flow: str, word: str) -> Reply needs { Bridge } {
 /// A line from the terminal; true for yes. The end of input is a no.
 priv fn agreed(mut lines: std.io.StdinLineReader, question: str) -> bool needs { std.sys.Stdio } {
     let _ = say("$question [y/n] ")
+    let line = next_line(mut lines).trim()
+    line == "y" || line == "yes"
+}
+
+/// Empty at the end of input.
+priv fn next_line(mut lines: std.io.StdinLineReader) -> str needs { std.sys.Stdio } {
     let line = try { lines.next_line()? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None,
     }
-    if line is .Some(text) { text.trim() == "y" || text.trim() == "yes" } else { false }
+    line ?? ""
 }
 
 pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usage } {
@@ -28,6 +34,8 @@ pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usag
         params: [
             Param { name: "user", kind: .Text, help: "Whom to verify; your own other devices by default", positional: true },
             Param { name: "device", kind: .Text, help: "Only this device ID" },
+            Param { name: "qr", kind: .Flag, help: "Show a QR code for the other device to scan, instead of emoji" },
+            Param { name: "scan", kind: .Flag, help: "Wait to be asked, and read the QR code of the other device from a picture" },
             Param { name: "wait", kind: .Flag, help: "Wait to be asked instead of asking" },
         ]
     }
@@ -37,13 +45,15 @@ pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usag
     if !first.ok { return complain(first, !std.sys.Stdio.is_tty(2)) }
     follow("{}", Policy {})
     let flow = ""
-    if flag_at(c, "wait") {
+    let scan = flag_at(c, "scan")
+    if flag_at(c, "wait") || scan {
         let _ = say("Waiting to be asked. Start the verification on the other device.\n")
     } else {
         let parts: Vec<str> = []
         for key in ["user", "device"] {
             if !text_at(c, key).is_empty() { parts.push("${quote(key)}:${quote(text_at(c, key))}") }
         }
+        if flag_at(c, "qr") { parts.push("\"qr\":true") }
         let started = call("verify_start", "{${std.text.join(parts, ",")}}", Policy {})
         if !started.ok {
             Bridge.close()
@@ -66,7 +76,7 @@ pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usag
             let who = one_line("${text_at(step, "user_id")}, device ${text_at(step, "device_id")}")
             if agreed(mut lines, "$who wants to verify. Accept?") {
                 flow = id.clone()
-                let _ = answer_flow(id, "accept")
+                let _ = answer_flow(id, if scan { "accept_scan" } else { "accept" })
             } else { let _ = answer_flow(id, "cancel") }
             continue
         }
@@ -74,6 +84,18 @@ pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usag
         if state == "compare" {
             let _ = say("\n  ${emoji_line(step)}\n\n")
             let _ = answer_flow(id, if agreed(mut lines, "Does the other device show the same, in the same order?") { "match" } else { "mismatch" })
+        } else if state == "show" {
+            let _ = say("Scan this with the other device:\n\n${std.text.join(qr_lines(qr_rows(step)), "\n")}\n\n")
+        } else if state == "scanned" {
+            let _ = answer_flow(id, if agreed(mut lines, "It was scanned. Does the other device say that it worked?") { "match" } else { "mismatch" })
+        } else if state == "scan" {
+            let _ = say("Path of a picture or screenshot with the other device's QR code: ")
+            let path = next_line(mut lines)
+            let read = call("verify_answer", "{\"flow\":${quote(id)},\"answer\":\"scan\",\"path\":${quote(path.trim())}}", Policy {})
+            if !read.ok {
+                std.sys.Stdio.eprintln(safe("vena: ${read.message()}"))
+                let _ = answer_flow(id, "cancel")
+            }
         } else if state == "confirmed" {
             let _ = say("Waiting for the other side to confirm.\n")
         } else if state == "done" {

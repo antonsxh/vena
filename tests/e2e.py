@@ -136,11 +136,12 @@ def bodies(account, room, **kw):
 
 
 def png(width, height, color=(255, 0, 0)):
-    """A plain PNG, by hand."""
+    """A PNG by hand, in one color or by a function of x and y."""
     import struct, zlib
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = (b"\0" + bytes(color) * width) * height
+    at = color if callable(color) else lambda x, y: color
+    rows = b"".join(b"\0" + b"".join(bytes(at(x, y)) for x in range(width)) for y in range(height))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
@@ -221,6 +222,87 @@ def test_recovery(a, b, room):
     assert second.ok("recover", stdin=key + "\n")["device_verified"]
     assert bodies(second, room)[-1] == "from before"
     second.ok("logout")
+
+
+def test_polls(a, b, room):
+    poll = a.ok("poll", room, "Lunch?", "--answer", "Soup", "--answer", "Salad")["event_id"]
+    shown = b.ok("messages", room)["messages"][-1]
+    assert (shown["type"], shown["body"], [x["text"] for x in shown["poll"]["answers"]]) == ("poll", "Lunch?", ["Soup", "Salad"])
+    b.ok("vote", room, poll, "--choice", "1")
+    a.ok("vote", room, poll, "--choice", "Salad")
+    counted = b.ok("vote", room, poll, "--choice", "2")["poll"]
+    assert [x["votes"] for x in counted["answers"]] == [0, 2] and counted["answers"][1]["mine"]
+    b.fails("invalid_args", 2, "vote", room, poll, "--choice", "1", "--choice", "2")
+    b.fails("invalid_args", 2, "vote", room, poll, "--choice", "Pizza")
+    b.fails("invalid_args", 2, "poll", room, "Alone?", "--answer", "x")
+    b.ok("vote", room, poll)
+    a.ok("end-poll", room, poll)
+    b.fails("forbidden", 5, "vote", room, poll, "--choice", "1")
+    done = b.ok("messages", room)["messages"][-1]["poll"]
+    assert done["ended"] and [x["votes"] for x in done["answers"]] == [0, 1]
+    secret = a.ok("poll", room, "Who?", "--answer", "x", "--answer", "y", "--secret")["event_id"]
+    a.ok("vote", room, secret, "--choice", "x")
+    assert "votes" not in b.ok("poll-results", room, secret)["poll"]["answers"][0]
+
+
+def test_sign_out(a, b, room):
+    lost = Account("lost", a.user, a.password)
+    device = lost.login()["device_id"]
+    a.fails("forbidden", 5, "sign-out", "--device", device, env={"VENA_PASSWORD": "wrong"})
+    a.fails("invalid_args", 2, "sign-out", "--device", a.ok("status")["device_id"], env={"VENA_PASSWORD": a.password})
+    a.ok("sign-out", "--device", device, env={"VENA_PASSWORD": a.password})
+    assert device not in [d["device_id"] for d in a.ok("devices")["devices"]]
+    lost.fails("not_logged_in", 3, "rooms")
+    lost.ok("logout", "--local")
+
+
+def test_qr_verification(a, b, room):
+    """One device shows a QR code, the other reads it from a picture of the terminal."""
+    second = Account("scanning", a.user, a.password)
+    device = second.login()["device_id"]
+    scanner = subprocess.Popen(second.cmd("verify", "--scan"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    time.sleep(3)
+    shower = subprocess.Popen(a.cmd("verify", "--qr", "--device", device), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        scanner.stdin.write("y\n")
+        scanner.stdin.flush()
+        rows = []
+        for line in shower.stdout:
+            if "\x1b[38;2;0;0;0" in line:
+                cells = line.split("m", 1)[1].split("\x1b")[0]
+                rows += [[c in "█▀" for c in cells], [c in "█▄" for c in cells]]
+            elif rows:
+                break
+        assert len(rows) > 20, "no QR code was shown"
+        picture = WORK / "code.png"
+        picture.write_bytes(png(len(rows[0]) * 4, len(rows) * 4, lambda x, y: (0, 0, 0) if rows[y // 4][x // 4] else (255, 255, 255)))
+        scanner.stdin.write(f"{picture}\n")
+        scanner.stdin.flush()
+        shower.stdin.write("y\n")
+        shower.stdin.flush()
+        assert (shower.wait(30), scanner.wait(30)) == (0, 0)
+    finally:
+        shower.kill()
+        scanner.kill()
+    assert {d["device_id"]: d["verified"] for d in a.ok("devices")["devices"]}[device]
+    second.ok("logout")
+
+
+def test_classic_sync(a, b, room):
+    """Everything above uses sliding sync, which Synapse has. This is the way for other servers."""
+    old = Account("classic", a.user, a.password)
+    status = old.ok("login", old.user, "--homeserver", SERVER, "--classic-sync", env={"VENA_PASSWORD": old.password})
+    assert a.ok("status")["sliding_sync"] and not status["sliding_sync"]
+    b.ok("messages", room)
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(old.ok, "wait", "--room", room, "--timeout", "30")
+        time.sleep(2)
+        b.ok("send", room, "for both")
+        assert waiting.result()["message"]["body"] == "for both"
+    old.ok("send", room, "from the classic one")
+    assert bodies(b, room)[-1] == "from the classic one"
+    assert room in [r["room_id"] for r in old.ok("rooms")["rooms"]]
+    old.ok("logout")
 
 
 def test_moderation(a, b, room):

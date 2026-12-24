@@ -238,6 +238,92 @@ test "a picture that does not add up is an empty one" {
     assert picture(cursor("null")).width == 0
 }
 
+const POLL: str = r#"{"messages":[{"event_id":"$p","sender":"@a:hs","ts":0,"type":"poll","body":"Lunch?","poll":{"max":MAX,"ended":false,"answers":[
+    {"id":"1","text":"Soup","votes":2,"mine":true},{"id":"2","text":"Salad","votes":0},{"id":"3","text":"Rice","votes":1}]}}]}"#
+
+test "a digit votes in the picked poll, replacing or adding" {
+    for (max, want) in [("1", "2"), ("2", "1 2")] {
+        let c = opened()
+        reply(mut c, "shown", "!a", POLL.replace("MAX", max))
+        let _ = asked(mut c)
+        let text = screen(mut c, 90, 20)
+        assert text.contains("Poll: Lunch?") && text.contains("1. Soup  2  (you)")
+        c.pick = "$$p"
+        key(mut c, '2')
+        let chosen = [cursor(q).as_str() ?? "" for q in list_at(sent(mut c), "choice")]
+        assert c.outbox[0].op == "vote" && std.text.join(chosen, " ") == want
+        let _ = asked(mut c)
+        key(mut c, '9')
+        assert c.outbox.is_empty()
+    }
+}
+
+test "a digit on the chosen answer takes the vote back" {
+    let c = opened()
+    reply(mut c, "shown", "!a", POLL.replace("MAX", "1"))
+    let _ = asked(mut c)
+    c.pick = "$$p"
+    key(mut c, '1')
+    assert list_at(sent(mut c), "choice").is_empty()
+}
+
+test "/poll takes a question and answers" {
+    let c = opened()
+    let _ = c.input.insert("/poll Lunch? | Soup | Salad")
+    c.submit_input()
+    assert c.outbox[0].op == "poll" && text_at(sent(mut c), "question") == "Lunch?"
+    assert list_at(sent(mut c), "answer") == ["\"Soup\"", "\"Salad\""]
+    let _ = asked(mut c)
+    let _ = c.input.insert("/poll Alone?")
+    c.submit_input()
+    assert c.failed && c.outbox.is_empty()
+}
+
+test "Kitty gets the picture once and is shown it by placeholders" {
+    let c = talk()
+    c.graphics = .Kitty
+    let _ = screen(mut c, 90, 20)
+    assert text_at(sent(mut c), "format") == "png" && number_at(sent(mut c), "width") == 48 * 8
+    let _ = asked(mut c)
+    reply(mut c, "preview", "$3", r#"{"format":"png","width":80,"height":33,"pixels":"QUJD"}"#)
+    assert c.direct.contains("a=T,U=1,q=2,f=100,i=1,c=10,r=3,m=0;QUJD")
+    assert [r.line for r in rows(c, 60) if r.look == .Image].len() == 3
+    assert screen(mut c, 90, 20).contains("\u{10EEEE}")
+}
+
+test "a long picture goes to Kitty in pieces" {
+    let sent = kitty_send(7, 2, 2, std.text.repeat("A", 9000))
+    assert sent.split("\u{1b}_G").len() == 4
+    assert sent.contains("i=7,c=2,r=2,m=1;") && sent.contains("q=2,m=1;") && sent.contains("q=2,m=0;")
+}
+
+test "Sixel is written only after its frame, and only while it is open" {
+    let c = talk()
+    c.graphics = .Sixel
+    let _ = screen(mut c, 90, 20)
+    let _ = asked(mut c)
+    c.pick = "$3"
+    key(mut c, 'v')
+    assert text_at(sent(mut c), "format") == "sixel"
+    reply(mut c, "preview", large("$3"), r#"{"format":"sixel","width":80,"height":32,"pixels":"SIXEL"}"#)
+    assert c.sixel_due && c.direct.is_empty()
+    c.on_painted()
+    assert c.direct.contains("[2;32HSIXEL")
+    c.direct = ""
+    key(mut c, terminal.KEY_ESCAPE)
+    c.on_painted()
+    assert c.view.is_empty() && c.direct.is_empty()
+}
+
+test "pictures in full resolution are for terminals that said who they are" {
+    let caps = terminal.caps_from_term_env(terminal.Env {})
+    assert graphics_of(caps) == .Blocks
+    caps.kind = .Kitty
+    assert graphics_of(caps) == .Kitty
+    caps.mux = .Tmux
+    assert graphics_of(caps) == .Blocks
+}
+
 test "a verification is answered with Ctrl-Y and Ctrl-N, never by typing" {
     let c = opened()
     let step = fn_step("requested")

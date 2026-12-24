@@ -12,7 +12,7 @@ use std::{
 };
 
 use matrix_sdk::{
-    Room, RoomMemberships, RoomState,
+    AuthApi, Room, RoomMemberships, RoomState,
     attachment::{
         AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
     },
@@ -25,9 +25,9 @@ use matrix_sdk::{
         reply::{EnforceThread, Reply},
     },
     ruma::{
-        EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId,
-        UInt,
-        api::client::{room::create_room, space::get_hierarchy},
+        EventId, OwnedDeviceId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId,
+        RoomOrAliasId, UInt,
+        api::client::{room::create_room, space::get_hierarchy, uiaa},
         assign,
         events::{
             InitialStateEvent, Mentions,
@@ -46,6 +46,7 @@ use matrix_sdk::{
         room::RoomType,
         serde::Raw,
     },
+    sliding_sync::Version,
 };
 use serde_json::{Value, json};
 use tokio::{sync::broadcast, time::Instant};
@@ -93,7 +94,18 @@ pub fn repeatable(op: &str) -> bool {
 
 /// Operations that send an event, and so carry a transaction id the homeserver deduplicates by.
 pub fn is_send(op: &str) -> bool {
-    matches!(op, "send" | "edit" | "react" | "unreact" | "redact" | "send_file")
+    matches!(
+        op,
+        "send"
+            | "edit"
+            | "react"
+            | "unreact"
+            | "redact"
+            | "send_file"
+            | "poll"
+            | "vote"
+            | "end_poll"
+    )
 }
 
 pub struct Args<'a> {
@@ -369,9 +381,32 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
         "preview" => preview(s, &args).await,
         "verify_start" => {
             let target = user(args.str("user").unwrap_or(&s.me))?;
-            s.flows.start(&s.client, &target, args.str("device")).await
+            s.flows.start(&s.client, &target, args.str("device"), args.flag("qr")).await
         }
-        "verify_answer" => s.flows.answer(args.need("flow")?, args.need("answer")?).await,
+        "verify_answer" => {
+            let path = args.str("path").map(Path::new);
+            s.flows.answer(args.need("flow")?, args.need("answer")?, path).await
+        }
+        "poll" => ask_poll(s, &args).await,
+        "poll_results" => {
+            let room = args.room(s)?;
+            let id = args.need_event("event")?;
+            let poll = results(&room, &fetch(&room, &id).await?, &s.me).await?;
+            Ok(json!({ "room_id": room.room_id(), "event_id": id, "poll": poll }))
+        }
+        "vote" => vote(s, &args).await,
+        "end_poll" => {
+            let (room, id) = (args.room(s)?, args.need_event("event")?);
+            let poll = results(&room, &fetch(&room, &id).await?, &s.me).await?;
+            let content = json!({
+                "m.relates_to": { "rel_type": "m.reference", "event_id": id },
+                "org.matrix.msc3381.poll.end": {},
+                "org.matrix.msc1767.text": "The poll has ended.",
+            });
+            send_raw(&room, "org.matrix.msc3381.poll.end", content, args.txn()?).await?;
+            Ok(json!({ "room_id": room.room_id(), "event_id": id, "ended": true, "poll": poll }))
+        }
+        "sign_out" => sign_out(s, &args).await,
         "verify_list" => Ok(s.flows.list()),
         "kick" => {
             let (room, target) = (args.room(s)?, user(args.need("user")?)?);
@@ -423,6 +458,7 @@ async fn status(host: &Arc<Host>) -> OpResult {
         "device_id": session.client.device_id(),
         "homeserver": session.client.homeserver(),
         "synced": session.is_synced(),
+        "sliding_sync": !matches!(session.client.sliding_sync_version(), Version::None),
         "sync_error": sync_error.map(|e| e.to_json()),
         "device_verified": verified,
         "recovery": format!("{:?}", encryption.recovery().state()).to_lowercase(),
@@ -442,7 +478,9 @@ async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
         )
         .hint("`vena logout` first, or use another --home"));
     }
-    let credentials = if args.flag("sso") {
+    let credentials = if args.flag("oauth") {
+        Credentials::OAuth
+    } else if args.flag("sso") {
         Credentials::Sso
     } else if let Some(token) = args.str("token") {
         Credentials::Token(token.to_owned())
@@ -461,9 +499,15 @@ async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
         _ => return Err(OpError::invalid("`homeserver` is required")),
     };
     let device = args.str("device_name").unwrap_or("vena");
-    let session =
-        Session::login(&host.data_dir, &homeserver, credentials, device, host.events.clone())
-            .await?;
+    let session = Session::login(
+        &host.data_dir,
+        &homeserver,
+        credentials,
+        device,
+        args.flag("classic_sync"),
+        host.events.clone(),
+    )
+    .await?;
     *host.session.write().await = Some(session);
     status(host).await
 }
@@ -476,8 +520,19 @@ async fn logout(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
     Ok(json!({ "logged_in": false, "user_id": session.me }))
 }
 
+/// Unread notifications, and how many of them mention the reader. Over sliding sync servers leave
+/// the counting to the client, and Synapse says 0 for every room.
+fn unread(room: &Room) -> (u64, u64) {
+    if matches!(room.client().sliding_sync_version(), Version::None) {
+        let counts = room.unread_notification_counts();
+        (counts.notification_count, counts.highlight_count)
+    } else {
+        (room.num_unread_notifications(), room.num_unread_mentions())
+    }
+}
+
 async fn summary(s: &Session, room: &Room) -> Value {
-    let counts = room.unread_notification_counts();
+    let (unread, mentions) = unread(room);
     json!({
         "room_id": room.room_id(),
         "name": room_name(room).await,
@@ -488,8 +543,8 @@ async fn summary(s: &Session, room: &Room) -> Value {
         "direct": room.is_dm(),
         "space": room.is_space(),
         "members": room.joined_members_count(),
-        "unread": counts.notification_count,
-        "mentions": counts.highlight_count,
+        "unread": unread,
+        "mentions": mentions,
         "last_active": s.last_active(room.room_id().as_str()),
     })
 }
@@ -607,6 +662,162 @@ async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
     Ok(json!({ "room_id": room.room_id(), "messages": messages, "total": ids.len() }))
 }
 
+async fn send_raw(
+    room: &Room,
+    kind: &str,
+    content: Value,
+    txn: OwnedTransactionId,
+) -> Result<OwnedEventId, OpError> {
+    Ok(room.send_raw(kind, content).with_transaction_id(&txn).await?.response.event_id)
+}
+
+async fn ask_poll(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let question = args.need("question")?;
+    let answers = args.list("answer");
+    if !(2..=20).contains(&answers.len()) || answers.iter().any(|a| a.trim().is_empty()) {
+        return Err(OpError::invalid("a poll needs 2 to 20 answers"));
+    }
+    let max = args.args["max"].as_u64().unwrap_or(1).clamp(1, answers.len() as u64);
+    let kind = if args.flag("secret") { "undisclosed" } else { "disclosed" };
+    // For clients without polls, the whole of it as text.
+    let mut text = question.to_owned();
+    for (at, answer) in answers.iter().enumerate() {
+        text.push_str(&format!("\n{}. {answer}", at + 1));
+    }
+    let choices: Vec<Value> = answers
+        .iter()
+        .enumerate()
+        .map(
+            |(at, answer)| json!({ "id": (at + 1).to_string(), "org.matrix.msc1767.text": answer }),
+        )
+        .collect();
+    let content = json!({
+        "org.matrix.msc3381.poll.start": {
+            "question": { "org.matrix.msc1767.text": question, "body": question, "msgtype": "m.text" },
+            "kind": format!("org.matrix.msc3381.poll.{kind}"), "max_selections": max, "answers": choices,
+        },
+        "org.matrix.msc1767.text": text,
+    });
+    let id = send_raw(&room, "org.matrix.msc3381.poll.start", content, args.txn()?).await?;
+    Ok(json!({ "room_id": room.room_id(), "event_id": id }))
+}
+
+/// A poll with its votes, which the server keeps apart from it.
+async fn results(room: &Room, start: &Value, me: &str) -> OpResult {
+    let id = start["event_id"].as_str().and_then(|id| OwnedEventId::try_from(id).ok());
+    let not_poll = || OpError::invalid("this message is not a poll");
+    let id = id.ok_or_else(not_poll)?;
+    if timeline::tally(start, &[], me).is_none() {
+        return Err(not_poll());
+    }
+    let mut related = Vec::new();
+    let mut from = None;
+    // A thousand votes, which is plenty for a chat and an end for a loop.
+    for _ in 0..10 {
+        let options = RelationsOptions {
+            from: from.take(),
+            limit: Some(UInt::from(100u8)),
+            include_relations: IncludeRelations::RelationsOfType(RelationType::Reference),
+            ..RelationsOptions::default()
+        };
+        let page = room.relations(id.clone(), options).await?;
+        related.extend(readable(room, &page.chunk).await);
+        from = page.next_batch_token;
+        if from.is_none() {
+            break;
+        }
+    }
+    timeline::tally(start, &related, me).ok_or_else(not_poll)
+}
+
+/// Adds the counts to the polls among `messages`.
+async fn count_polls(room: &Room, messages: &mut [Value], me: &str) {
+    for message in messages.iter_mut().filter(|m| m["type"] == "poll").rev().take(10) {
+        let id = message["event_id"].as_str().and_then(|id| OwnedEventId::try_from(id).ok());
+        let Some(id) = id else { continue };
+        if let Ok(start) = fetch(room, &id).await
+            && let Ok(poll) = results(room, &start, me).await
+        {
+            message["poll"] = poll;
+        }
+    }
+}
+
+async fn vote(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let id = args.need_event("event")?;
+    let start = fetch(&room, &id).await?;
+    let poll = results(&room, &start, &s.me).await?;
+    if poll["ended"] == json!(true) {
+        return Err(OpError::new("forbidden", "this poll has ended"));
+    }
+    let answers = poll["answers"].as_array().cloned().unwrap_or_default();
+    let mut chosen = Vec::new();
+    for choice in args.list("choice") {
+        // By number as shown, by text, or by the ID other clients made up.
+        let at = choice.parse::<usize>().ok().and_then(|n| answers.get(n.wrapping_sub(1)));
+        let by_name = || answers.iter().find(|a| a["id"] == choice || a["text"] == choice);
+        let found = at.or_else(by_name).ok_or_else(|| {
+            OpError::invalid(format!("there is no answer `{choice}`")).details(json!(answers))
+        })?;
+        chosen.push(found["id"].clone());
+    }
+    let max = poll["max"].as_u64().unwrap_or(1);
+    if chosen.len() as u64 > max {
+        return Err(OpError::invalid(format!("this poll takes at most {max} answers")));
+    }
+    let content = json!({
+        "m.relates_to": { "rel_type": "m.reference", "event_id": id },
+        "org.matrix.msc3381.poll.response": { "answers": chosen },
+    });
+    send_raw(&room, "org.matrix.msc3381.poll.response", content, args.txn()?).await?;
+    let poll = results(&room, &start, &s.me).await?;
+    Ok(json!({ "room_id": room.room_id(), "event_id": id, "poll": poll }))
+}
+
+/// Ends the sessions of other devices, which the server wants the password for.
+async fn sign_out(s: &Session, args: &Args<'_>) -> OpResult {
+    let ids: Vec<OwnedDeviceId> =
+        args.list("device").into_iter().map(OwnedDeviceId::from).collect();
+    if ids.is_empty() {
+        return Err(OpError::invalid("`device` is required"));
+    }
+    if ids.iter().any(|id| s.client.device_id() == Some(id)) {
+        return Err(OpError::invalid("this is the device you are using: `vena logout` ends it"));
+    }
+    let known = s.client.devices().await?.devices;
+    if let Some(id) = ids.iter().find(|id| !known.iter().any(|d| d.device_id == **id)) {
+        return Err(OpError::new("not_found", format!("you have no device `{id}`")));
+    }
+    if matches!(s.client.auth_api(), Some(AuthApi::OAuth(_))) {
+        let page =
+            s.client.oauth().server_metadata().await.ok().and_then(|m| m.account_management_uri);
+        let error =
+            OpError::new("forbidden", "this server signs devices out on its own website only");
+        return Err(match page {
+            Some(page) => error.hint(format!("open {page}")),
+            None => error,
+        });
+    }
+    if let Err(error) = s.client.delete_devices(&ids, None).await {
+        let Some(info) = error.as_uiaa_response() else { return Err(error.into()) };
+        let user = uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(s.me.clone()));
+        let mut password = uiaa::Password::new(user, args.need("password")?.to_owned());
+        password.session = info.session.clone();
+        s.client.delete_devices(&ids, Some(uiaa::AuthData::Password(password))).await.map_err(
+            |e| {
+                if e.as_uiaa_response().is_some() {
+                    OpError::new("forbidden", "the server did not accept this password")
+                } else {
+                    e.into()
+                }
+            },
+        )?;
+    }
+    Ok(json!({ "signed_out": ids }))
+}
+
 async fn unreact(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let target = args.need_event("event")?;
@@ -691,25 +902,13 @@ async fn preview(s: &Session, args: &Args<'_>) -> OpResult {
     };
     let request = MediaRequestParameters { source, format: MediaFormat::File };
     let data = s.client.media().get_media_content(&request, true).await?;
-    let side = |key: &str| args.args[key].as_u64().unwrap_or(60).clamp(2, 400) as u32;
+    let side = |key: &str| args.args[key].as_u64().unwrap_or(60).clamp(2, 2000) as u32;
     let (width, height) = (side("width"), side("height"));
+    let format = args.str("format").unwrap_or("rgb").to_owned();
     // Decoding is work for a thread that may take its time.
-    let picture = tokio::task::spawn_blocking(move || shrink(&data, width, height)).await;
-    let picture = picture.map_err(|_| OpError::new("internal", "the image decoder panicked"))??;
-    let pixels: String = picture.as_raw().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(json!({ "width": picture.width(), "height": picture.height(), "pixels": pixels }))
-}
-
-fn shrink(data: &[u8], width: u32, height: u32) -> Result<image::RgbImage, OpError> {
-    let broken = |e: image::ImageError| OpError::invalid(format!("the image cannot be shown: {e}"));
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-    // A small file can claim to be a huge picture.
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_000);
-    limits.max_image_height = Some(16_000);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader.decode().map_err(broken)?.thumbnail(width, height).to_rgb8())
+    let work = move || crate::picture::render(&data, width, height, &format);
+    let picture = tokio::task::spawn_blocking(work).await;
+    picture.map_err(|_| OpError::new("internal", "the image decoder panicked"))?
 }
 
 async fn room(s: &Session, args: &Args<'_>) -> OpResult {
@@ -832,7 +1031,7 @@ async fn history(
 async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let limit = args.limit(30);
-    let (messages, next) = match args.event("thread")? {
+    let (mut messages, next) = match args.event("thread")? {
         Some(root) => {
             let options = RelationsOptions {
                 from: args.str("before").map(ToOwned::to_owned),
@@ -850,6 +1049,7 @@ async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
         }
         None => history(&room, &s.me, limit, args.str("before")).await?,
     };
+    count_polls(&room, &mut messages, &s.me).await;
     Ok(json!({
         "room_id": room.room_id(), "room_name": room_name(&room).await,
         "messages": messages, "before": next,
@@ -868,9 +1068,8 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
     let me = user(&s.me)?;
     let mut out = Vec::new();
     for room in s.client.joined_rooms() {
-        let counts = room.unread_notification_counts();
-        let wanted =
-            if args.flag("mentions") { counts.highlight_count } else { counts.notification_count };
+        let (unread, mentions) = unread(&room);
+        let wanted = if args.flag("mentions") { mentions } else { unread };
         if !room_allowed(args.policy, room.room_id().as_str())
             || (wanted == 0 && !room.is_marked_unread())
         {
@@ -893,7 +1092,7 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
         messages.drain(..extra);
         out.push(json!({
             "room_id": room.room_id(), "name": room_name(&room).await,
-            "unread": counts.notification_count, "mentions": counts.highlight_count,
+            "unread": unread, "mentions": mentions,
             "messages": messages, "more": extra > 0 || !complete,
         }));
     }
@@ -1282,21 +1481,6 @@ mod tests {
         assert_eq!(path(root.join("link"), true).unwrap_err().code, "denied");
         assert_eq!(path(base.join("new.txt"), false).unwrap_err().code, "denied");
         std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn pictures_shrink_and_bombs_are_refused() {
-        let mut png = std::io::Cursor::new(Vec::new());
-        let picture = image::RgbImage::from_pixel(200, 100, image::Rgb([255, 0, 0]));
-        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let small = shrink(png.get_ref(), 20, 20).unwrap();
-        assert_eq!((small.width(), small.height()), (20, 10));
-        assert_eq!(small.get_pixel(3, 3).0, [255, 0, 0]);
-        // The header alone claims 100000 by 100000 pixels.
-        let mut bomb = png.into_inner();
-        bomb[16..24].copy_from_slice(&[0, 1, 0x86, 0xa0, 0, 1, 0x86, 0xa0]);
-        assert!(shrink(&bomb, 20, 20).is_err());
-        assert!(shrink(b"no image", 20, 20).is_err());
     }
 
     #[test]

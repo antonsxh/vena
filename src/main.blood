@@ -81,7 +81,7 @@ pub fn help() -> str {
     let out = """
 vena: Matrix for agents, in the terminal
 
-  vena login @name:server      log in, then:
+  vena login @name:server      log in (or --oauth, --sso), then:
   vena tui                     chat in the terminal
   vena mcp                     serve agents over the Model Context Protocol
   vena listen [--room ROOM]    print live events, one JSON object a line
@@ -198,8 +198,11 @@ priv fn run_op(op: Op, argv: Vec<str>, json: bool) -> u8 needs { Bridge, std.sys
         // The last `-` given for the body stands for what is piped in.
         args = replace_text(args, "body", read_stdin()?)
     }
-    if op.name == "login" && !flag_at(cursor(args), "sso") {
-        if text_at(cursor(args), "user").is_empty() { fail Usage { message: "`login` needs a user like @name:server, or --sso" } }
+    let browser = flag_at(cursor(args), "sso") || flag_at(cursor(args), "oauth")
+    if op.name == "login" && browser { return login_in_browser(args, json) }
+    if op.name == "sign_out" { args = with_field(args, "password", secret("VENA_PASSWORD", "Password: ")?) }
+    if op.name == "login" {
+        if text_at(cursor(args), "user").is_empty() { fail Usage { message: "`login` needs a user like @name:server, --oauth or --sso" } }
         args = with_field(args, "password", secret("VENA_PASSWORD", "Password: ")?)
     }
     if op.name == "recover" {
@@ -209,6 +212,35 @@ priv fn run_op(op: Op, argv: Vec<str>, json: bool) -> u8 needs { Bridge, std.sys
     Bridge.close()
     if !reply.ok { return complain(reply, json) }
     if json { say("${reply.data}\n") } else { say(describe(op.name, reply.data, now())) }
+}
+
+/// Logs in where a person has to confirm it, and shows them what to do. The steps come as events,
+/// because the login may be running in another process that hosts this folder.
+priv fn login_in_browser(args: str, json: bool) -> u8 needs { Bridge, std.sys.Clock, std.sys.Stdio } {
+    follow("{}", Policy {})
+    submit("\"login\"", "login", args, Policy {})
+    let outcome: Option<u8> = .None
+    while outcome is .None {
+        let event = next_event(60_000)
+        let c = cursor(event)
+        let kind = text_at(c, "type")
+        if kind == "login" {
+            // Said on standard error: standard output is for the outcome.
+            if json { std.sys.Stdio.eprintln(event) } else { std.sys.Stdio.eprintln(browser_steps(c)) }
+        } else if kind == "reply" && text_at(c, "tag") == "login" {
+            let reply = Reply.parse(raw_at(c, "reply"))
+            outcome = .Some(if !reply.ok { complain(reply, json) } else if json { say("${reply.data}\n") } else { say(describe("login", reply.data, now())) })
+        }
+    }
+    Bridge.close()
+    outcome ?? 1
+}
+
+pub fn browser_steps(c: std.json.Cursor) -> str {
+    let url = one_line(text_at(c, "url"))
+    if text_at(c, "kind") == "sso" { return "Open this address in a browser on this computer:\n\n  $url\n" }
+    let code = std.text.join(qr_lines(qr_rows(c)), "\n")
+    "$code\n\nScan this with a phone, or open the address on any device:\n\n  $url\n\nIt should show the code ${one_line(text_at(c, "code"))}. Waiting for you to confirm.\n"
 }
 
 /// The same object with the text at `key` replaced.

@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,7 +14,8 @@ use futures_util::StreamExt;
 use matrix_sdk::{
     Client, Room,
     encryption::verification::{
-        SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
+        QrVerification, QrVerificationData, QrVerificationState, SasState, SasVerification,
+        Verification, VerificationRequest, VerificationRequestState,
     },
     ruma::{
         OwnedDeviceId, UserId,
@@ -26,13 +28,18 @@ use matrix_sdk::{
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::error::{OpError, OpResult};
+use crate::error::{OpError, OpResult, chain};
 
 type Events = broadcast::Sender<Arc<Value>>;
 
 struct Flow {
     request: VerificationRequest,
     sas: Option<SasVerification>,
+    qr: Option<QrVerification>,
+    /// Whether this side shows a QR code instead of comparing emoji.
+    show: bool,
+    /// Whether this side reads the other one's QR code.
+    scan: bool,
     /// The last step published, for those who ask later.
     step: Value,
 }
@@ -76,7 +83,7 @@ impl Flows {
         let request = client.encryption().get_verification_request(sender, id).await;
         // Our own requests come back through the room.
         if let Some(request) = request.filter(|r| !r.we_started()) {
-            self.track(client, request);
+            self.track(client, request, false);
         }
     }
 
@@ -104,9 +111,16 @@ impl Flows {
         let _ = self.events.send(Arc::new(step));
     }
 
-    fn track(&self, client: &Client, request: VerificationRequest) -> String {
+    fn track(&self, client: &Client, request: VerificationRequest, show: bool) -> String {
         let id = request.flow_id().to_owned();
-        let flow = Flow { request: request.clone(), sas: None, step: Value::Null };
+        let flow = Flow {
+            request: request.clone(),
+            sas: None,
+            qr: None,
+            show,
+            scan: false,
+            step: Value::Null,
+        };
         let known = self.lock().insert(id.clone(), flow).is_some();
         if !known {
             tokio::spawn(self.clone().drive(client.clone(), id.clone(), request));
@@ -126,6 +140,16 @@ impl Flows {
                     self.step(&id, "requested", device);
                 }
                 VerificationRequestState::Ready { .. } => {
+                    let (show, scan) =
+                        self.lock().get(&id).map_or((false, false), |f| (f.show, f.scan));
+                    if show {
+                        return self.show_code(&client, &id, &request, changes).await;
+                    }
+                    if scan {
+                        self.step(&id, "scan", json!({}));
+                        state = changes.next().await;
+                        continue;
+                    }
                     self.step(&id, "ready", json!({}));
                     // Whoever asked begins. If the other side leaves it to us, we do after a while.
                     if !request.we_started() {
@@ -144,9 +168,10 @@ impl Flows {
                 VerificationRequestState::Transitioned { verification, .. } => {
                     return match verification {
                         Verification::SasV1(sas) => self.compare(&client, &id, sas).await,
+                        Verification::QrV1(qr) => self.follow_code(&client, &id, qr).await,
                         _ => {
                             let _ = request.cancel().await;
-                            let reason = "the other device wants a method other than emoji";
+                            let reason = "the other device wants a method Vena does not know";
                             self.step(&id, "cancelled", json!({ "reason": reason }));
                         }
                     };
@@ -165,6 +190,65 @@ impl Flows {
     async fn finish(&self, client: &Client, id: &str) {
         let _ = tokio::time::timeout(Duration::from_secs(5), client.wait_for_sync()).await;
         self.step(id, "done", json!({}));
+    }
+
+    async fn show_code(
+        &self,
+        client: &Client,
+        id: &str,
+        request: &VerificationRequest,
+        mut changes: impl futures_util::Stream<Item = VerificationRequestState> + Unpin,
+    ) {
+        let code = match request.generate_qr_code().await {
+            Ok(Some(code)) => code,
+            Ok(None) => {
+                let _ = request.cancel().await;
+                let reason = "the other device cannot scan QR codes; try emoji";
+                return self.step(id, "cancelled", json!({ "reason": reason }));
+            }
+            Err(error) => {
+                let _ = request.cancel().await;
+                let error = OpError::from(error).message;
+                return self.step(id, "cancelled", json!({ "reason": error }));
+            }
+        };
+        let bytes = code.to_bytes().unwrap_or_default();
+        self.step(id, "show", json!({ "qr": modules(&bytes) }));
+        // The other side may give up on the request before it scans anything.
+        let gone = async {
+            while let Some(state) = changes.next().await {
+                if let VerificationRequestState::Cancelled(info) = state {
+                    return info.reason().to_owned();
+                }
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            () = self.follow_code(client, id, code) => {}
+            reason = gone => self.step(id, "cancelled", json!({ "reason": reason })),
+        }
+    }
+
+    async fn follow_code(&self, client: &Client, id: &str, qr: QrVerification) {
+        let mut changes = qr.changes();
+        if let Some(flow) = self.lock().get_mut(id) {
+            flow.qr = Some(qr.clone());
+        }
+        let mut state = Some(qr.state());
+        while let Some(now) = state {
+            match now {
+                QrVerificationState::Scanned => self.step(id, "scanned", json!({})),
+                QrVerificationState::Confirmed | QrVerificationState::Reciprocated => {
+                    self.step(id, "confirmed", json!({}));
+                }
+                QrVerificationState::Done { .. } => return self.finish(client, id).await,
+                QrVerificationState::Cancelled(info) => {
+                    return self.step(id, "cancelled", json!({ "reason": info.reason() }));
+                }
+                QrVerificationState::Started => {}
+            }
+            state = changes.next().await;
+        }
     }
 
     async fn compare(&self, client: &Client, id: &str, sas: SasVerification) {
@@ -203,8 +287,18 @@ impl Flows {
         }
     }
 
-    pub async fn start(&self, client: &Client, user: &UserId, device: Option<&str>) -> OpResult {
-        let methods = vec![VerificationMethod::SasV1];
+    pub async fn start(
+        &self,
+        client: &Client,
+        user: &UserId,
+        device: Option<&str>,
+        show: bool,
+    ) -> OpResult {
+        let methods = if show {
+            vec![VerificationMethod::QrCodeShowV1, VerificationMethod::ReciprocateV1]
+        } else {
+            vec![VerificationMethod::SasV1]
+        };
         let encryption = client.encryption();
         let unknown =
             |what: &str| OpError::new("not_found", format!("{what} has no encryption keys"));
@@ -220,30 +314,99 @@ impl Flows {
             let asked = identity.request_verification_with_methods(methods).await;
             asked.map_err(|e| OpError::new("server", crate::error::chain(&e)))?
         };
-        Ok(json!({ "flow": self.track(client, request) }))
+        Ok(json!({ "flow": self.track(client, request, show) }))
     }
 
     pub fn list(&self) -> Value {
         json!({ "flows": self.lock().values().map(|f| f.step.clone()).collect::<Vec<_>>() })
     }
 
-    pub async fn answer(&self, id: &str, answer: &str) -> OpResult {
-        let found = self.lock().get(id).map(|f| (f.request.clone(), f.sas.clone()));
-        let (request, sas) =
+    pub async fn answer(&self, id: &str, answer: &str, path: Option<&Path>) -> OpResult {
+        let found = self.lock().get(id).map(|f| (f.request.clone(), f.sas.clone(), f.qr.clone()));
+        let (request, sas, qr) =
             found.ok_or_else(|| OpError::new("not_found", "this verification is over"))?;
         let early = || OpError::invalid("there are no emoji to compare yet");
         match answer {
             "accept" => {
                 request.accept_with_methods(vec![VerificationMethod::SasV1]).await?;
             }
+            "accept_scan" => {
+                if let Some(flow) = self.lock().get_mut(id) {
+                    flow.scan = true;
+                }
+                let methods =
+                    vec![VerificationMethod::QrCodeScanV1, VerificationMethod::ReciprocateV1];
+                request.accept_with_methods(methods).await?;
+            }
+            "scan" => {
+                let path = path.ok_or_else(|| OpError::invalid("`path` is required"))?;
+                let bytes = read_code(&tokio::fs::read(path).await?)?;
+                let wrong = |e: &dyn std::error::Error| {
+                    OpError::invalid(format!("not the code of this verification: {}", chain(e)))
+                };
+                let data = QrVerificationData::from_bytes(bytes).map_err(|e| wrong(&e))?;
+                let started = request.scan_qr_code(data).await.map_err(|e| wrong(&e))?;
+                started.ok_or_else(|| OpError::invalid("there is nothing to scan yet"))?;
+            }
+            "match" if qr.is_some() => qr.ok_or_else(early)?.confirm().await?,
+            "mismatch" if qr.is_some() => qr.ok_or_else(early)?.cancel().await?,
             "match" => sas.ok_or_else(early)?.confirm().await?,
             "mismatch" => sas.ok_or_else(early)?.mismatch().await?,
             "cancel" => match sas {
                 Some(sas) => sas.cancel().await?,
                 None => request.cancel().await?,
             },
-            _ => return Err(OpError::invalid("`answer` is accept, match, mismatch or cancel")),
+            _ => {
+                return Err(OpError::invalid(
+                    "`answer` is accept, accept_scan, scan, match, mismatch or cancel",
+                ));
+            }
         }
         Ok(json!({ "flow": id, "answer": answer }))
+    }
+}
+
+/// A QR code as rows of `1` for dark and `0` for light, without a border.
+pub fn modules(bytes: &[u8]) -> Vec<String> {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(bytes, qrcode::EcLevel::L) else {
+        return Vec::new();
+    };
+    let dark = |c: &qrcode::Color| if *c == qrcode::Color::Dark { '1' } else { '0' };
+    code.to_colors().chunks(code.width()).map(|row| row.iter().map(dark).collect()).collect()
+}
+
+/// The bytes of the QR code in a picture.
+pub fn read_code(picture: &[u8]) -> Result<Vec<u8>, OpError> {
+    let grey = crate::picture::decode(picture)?.to_luma8();
+    let (width, height) = (grey.width() as usize, grey.height() as usize);
+    let at = |x: usize, y: usize| grey.get_pixel(x as u32, y as u32)[0];
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, at);
+    for grid in prepared.detect_grids() {
+        let mut bytes = Vec::new();
+        if grid.decode_to(&mut bytes).is_ok() {
+            return Ok(bytes);
+        }
+    }
+    Err(OpError::invalid("there is no readable QR code in this picture"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shown_code_can_be_read_back() {
+        // Verification codes are binary, zero bytes and all.
+        let secret: Vec<u8> = (0..120u8).map(|i| i.wrapping_mul(37)).collect();
+        let rows = modules(&secret);
+        let side = (rows.len() as u32 + 8) * 4;
+        let picture = image::GrayImage::from_fn(side, side, |x, y| {
+            let at = |v: u32| (v / 4).checked_sub(4).map(|v| v as usize);
+            let dark = at(x).zip(at(y)).and_then(|(x, y)| rows.get(y)?.as_bytes().get(x).copied());
+            image::Luma([if dark == Some(b'1') { 0 } else { 255 }])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(read_code(png.get_ref()).unwrap(), secret);
     }
 }

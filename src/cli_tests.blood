@@ -87,3 +87,25 @@ test "escape sequences in messages do not reach the terminal" {
     let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"\u001b]0;owned\u0007x","event_id":"$e"}"#), Now { ms: 0, zone_s: 0 })
     assert !line.contains("\u{1b}") && !line.contains("\u{7}")
 }
+
+test "a list can be required" {
+    assert refusal("poll", ["r", "Lunch?"]).contains("--answer")
+    assert list_at(cursor(parsed("poll", ["r", "Lunch?", "--answer", "a", "--answer", "b"])?), "answer").len() == 2
+    let .Some(op) = find_op("poll") else { assert false; return }
+    assert (try check_args(op, r#"{"room":"r","question":"q"}"#)).is_err()
+    check_args(op, r#"{"room":"r","question":"q","answer":["a","b"]}"#)?
+}
+
+test "a QR code has its border and one character for two modules" {
+    let lines = qr_lines(["10", "11"])
+    assert lines.len() == 5
+    // Rows 4 and 5 hold the code: dark over dark, then light over dark.
+    assert lines[2].contains("    █▄    ")
+    assert !lines[0].contains("█")
+}
+
+test "a browser login shows the address and the code, cleaned" {
+    let steps = browser_steps(cursor(r#"{"kind":"oauth","url":"https://a.b/x","code":"AB\u001b[2J12","qr":["1"]}"#))
+    assert steps.contains("https://a.b/x") && steps.contains("AB") && !steps.contains("[2J12\u{1b}")
+    assert !steps.contains("AB\u{1b}")
+}

@@ -84,3 +84,13 @@ jobs:
         run: |
           install -m755 dist/vena vena
           tests/e2e.sh
+      - name: Test logging in with OAuth
+        env:
+          MAS_VERSION: v1.31.1
+          MAS_SHA256: 8eb7dfbcffa88eeaabec0210a6280c736d5f8bad169eb36ac3e9251a3fb9692d
+        run: |
+          mkdir mas
+          curl -fsSL --retry 3 -o mas.tar.gz "https://github.com/element-hq/matrix-authentication-service/releases/download/$MAS_VERSION/mas-cli-x86_64-linux.tar.gz"
+          echo "$MAS_SHA256  mas.tar.gz" | sha256sum -c -
+          tar -xzf mas.tar.gz -C mas
+          PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | tail -1) MAS=$PWD/mas tests/oauth.sh

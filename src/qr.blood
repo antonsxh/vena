@@ -1,0 +1,30 @@
+/// QR codes in the terminal, two modules a character and always dark on light, whatever the theme.
+namespace vena
+
+/// `rows` holds `1` for dark and `0` for light, as the bridge gives them.
+pub fn qr_lines(rows: Vec<str>) -> Vec<str> {
+    let side = rows.len()
+    let out: Vec<str> = []
+    // Four light modules around it, without which scanners do not find the code.
+    let y: u64 = 0
+    while y < side + 8 {
+        let line = "\u{1b}[38;2;0;0;0;48;2;255;255;255m"
+        for x in 0..side + 8 {
+            let (upper, lower) = (module(rows, x, y), module(rows, x, y + 1))
+            line.push(if upper && lower { "█" } else if upper { "▀" } else if lower { "▄" } else { " " })
+        }
+        line.push("\u{1b}[0m")
+        out.push(line)
+        y += 2
+    }
+    out
+}
+
+priv fn module(rows: Vec<str>, x: u64, y: u64) -> bool {
+    if x < 4 || y < 4 || y - 4 >= rows.len() { return false }
+    let row = rows[y - 4]
+    x - 4 < row.len() && row.byte(x - 4) == '1'
+}
+
+/// The rows in a `qr` field.
+pub fn qr_rows(c: std.json.Cursor) -> Vec<str> { [cursor(r).as_str() ?? "" for r in list_at(c, "qr")] }

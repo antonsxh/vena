@@ -12,6 +12,8 @@ pub enum Msg {
     Bridge { json: str }
     Open { at: u64 }
     Pick { event: str }
+    /// The frame with the place for a Sixel picture is on screen.
+    Painted
 }
 
 /// What the message pane shows.
@@ -34,8 +36,23 @@ pub enum Draft {
     React { event: str }
 }
 
-/// A small picture, three bytes a pixel. Empty when it could not be loaded.
-pub struct Picture { pub width: u64, pub height: u64, pub pixels: Vec<u8> }
+/// A picture to draw. Empty when it could not be loaded.
+pub struct Picture {
+    /// In pixels when drawn as blocks, in cells when the terminal has the picture itself.
+    pub width: u64
+    pub height: u64
+    /// For blocks, three bytes a pixel.
+    pub pixels: Vec<u8> = []
+    /// The number Kitty knows it by.
+    pub kitty: u32 = 0
+    pub sixel: str = ""
+}
+
+@derive(Copy)
+pub struct Size { pub w: u64, pub h: u64 }
+
+/// How many lines of text a picture takes.
+priv fn Picture.lines(p: Picture) -> u64 { if p.kitty > 0 || !p.sixel.is_empty() { p.height } else { (p.height + 1) / 2 } }
 
 /// A verification that is under way.
 pub struct Verifying { pub flow: str, pub state: str, pub who: str, pub emoji: str }
@@ -77,6 +94,19 @@ pub struct Chat {
     pub verifying: Option<Verifying> = .None
     pub pictures: Map<str, Picture>
     pub images: bool = true
+    pub graphics: Graphics = .Blocks
+    /// The size of a character in pixels, once the terminal has told.
+    pub cell: Size = Size { w: 8, h: 16 }
+    /// The message whose picture fills the pane. Empty shows the conversation.
+    pub view: str = ""
+    /// Room for a picture in the pane, in cells, as it was last drawn, and where it starts.
+    pub pane_size: Size = Size { w: 48, h: 14 }
+    pub pane_at: Size = Size { w: 0, h: 0 }
+    /// A Sixel picture waits for its frame to be on screen.
+    pub sixel_due: bool = false
+    /// Bytes for the terminal itself, past the interface.
+    pub direct: str = ""
+    pub sent_pictures: u32 = 0
     pub notify: bool = true
     pub focused: bool = true
     /// Title and text to notify the person with.
@@ -160,6 +190,7 @@ pub fn Chat.show(mut c: Chat, move pane: Pane) {
     c.draft = .Message
     c.pick = ""
     c.panel = []
+    c.view = ""
     c.messages = []
     c.before = ""
     c.scroll = 0
@@ -265,7 +296,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     if !reply.ok {
         if op == "preview" {
             // Remembered as empty, so that it is not asked for again with every frame.
-            c.pictures.insert(room, Picture { width: 0, height: 0, pixels: [] })
+            c.pictures.insert(room, Picture { width: 0, height: 0 })
             return
         }
         // Reading receipts are a courtesy; failing to send one is not worth a warning.
@@ -274,7 +305,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     }
     let data = cursor(reply.data)
     if op == "preview" {
-        c.pictures.insert(room, picture(data))
+        c.receive_picture(room, data)
     } else if op == "devices" {
         c.panel = ["Devices of ${text_at(data, "user_id")}", ""]
         for d in list_at(data, "devices") { c.panel.push(device_line(cursor(d), c.now)) }
@@ -316,9 +347,10 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
             c.messages = []
         }
         c.list_rooms()
-    } else if op == "react" || op == "edit" || op == "pin" || op == "unpin" || op == "redact" || op == "unreact" {
+    } else if op == "react" || op == "edit" || op == "pin" || op == "unpin" || op == "redact" || op == "unreact" || op == "vote" || op == "end_poll" || op == "poll" {
         c.say("")
-        if c.pane == .Pins { c.reload() }
+        // Votes are counted by the server, not in the event.
+        if c.pane == .Pins || op == "vote" || op == "end_poll" { c.reload() }
     } else if op != "read" && op != "shown" && op != "older" {
         c.say("Done")
     }
@@ -368,10 +400,65 @@ priv fn upside_down(items: Vec<str>) -> Vec<str> {
     [items[n - 1 - i].clone() for i in 0..n]
 }
 
+/// Where a large picture is kept, beside the small one.
+priv fn large(event: str) -> str { "large $event" }
+
+/// Asks for a picture to fit `cols` by `lines` cells, in the best form the terminal can show.
+priv fn Chat.ask_picture(mut c: Chat, key: str, event: str, cols: u64, lines: u64) {
+    c.pictures.insert(key.clone(), Picture { width: 0, height: 0 })
+    let big = key != event
+    let form = match c.graphics {
+        .Kitty => "png",
+        .Sixel => if big { "sixel" } else { "rgb" },
+        .Blocks => "rgb",
+    }
+    let (w, h) = if form == "rgb" { (cols, lines * 2) } else { (cols * c.cell.w, lines * c.cell.h) }
+    c.ask("preview", key, room_args(c.open, ",\"event\":${quote(event)},\"format\":\"$form\",\"width\":$w,\"height\":$h"))
+}
+
+priv fn Chat.receive_picture(mut c: Chat, key: str, data: std.json.Cursor) {
+    let form = text_at(data, "format")
+    if form != "png" && form != "sixel" {
+        c.pictures.insert(key.clone(), picture(data))
+        return
+    }
+    // Rounded up to whole cells.
+    let width = std.num.clamp((number_at(data, "width") + c.cell.w - 1) / c.cell.w, 1, MAX_CELLS)
+    let height = std.num.clamp((number_at(data, "height") + c.cell.h - 1) / c.cell.h, 1, MAX_CELLS)
+    let content = text_at(data, "pixels")
+    if form == "png" {
+        c.sent_pictures += 1
+        c.direct.push(kitty_send(c.sent_pictures, width, height, content))
+        c.pictures.insert(key.clone(), Picture { width, height, kitty: c.sent_pictures })
+    } else {
+        c.pictures.insert(key.clone(), Picture { width, height, sixel: content })
+        c.sixel_due = true
+    }
+}
+
+/// The large picture on screen, written where the empty pane has been drawn.
+pub fn Chat.on_painted(mut c: Chat) {
+    if c.view.is_empty() { return }
+    if c.pictures.get_view(large(c.view)) is .Some(p) {
+        if !p.sixel.is_empty() {
+            c.direct.push("\u{1b}7\u{1b}[${c.pane_at.h + 1};${c.pane_at.w + 1}H${p.sixel}\u{1b}8")
+        }
+    }
+}
+
+priv fn Chat.open_view(mut c: Chat, event: str) {
+    c.view = event.clone()
+    let key = large(event)
+    // The size may have changed since the last time.
+    if c.pictures.contains(key) { let _ = c.pictures.remove(key) }
+    c.ask_picture(key, event, c.pane_size.w, c.pane_size.h)
+    c.say("Esc closes the picture")
+}
+
 /// The picture in a `preview` answer. Anything that does not add up is an empty one.
 pub fn picture(data: std.json.Cursor) -> Picture {
     let (width, height, hex) = (number_at(data, "width"), number_at(data, "height"), text_at(data, "pixels"))
-    if width > 1000 || height > 1000 || hex.len() != width * height * 6 { return Picture { width: 0, height: 0, pixels: [] } }
+    if width > 1000 || height > 1000 || hex.len() != width * height * 6 { return Picture { width: 0, height: 0 } }
     let pixels: Vec<u8> = Vec.with_capacity(hex.len() / 2)
     for i in 0..hex.len() / 2 { pixels.push(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1))) }
     Picture { width, height, pixels }
@@ -422,10 +509,33 @@ pub fn Chat.pick_by(mut c: Chat, down: bool) {
     }
     c.pick = text_at(cursor(c.messages[at]), "event_id")
     if at == 0 { c.load_older() }
-    c.say(PICK_KEYS)
+    c.say_keys()
 }
 
-const PICK_KEYS: str = "r reply  a react  u unreact  e edit  d delete  s save  t thread  p pin  P unpin  Esc back"
+priv fn Chat.say_keys(mut c: Chat) {
+    let poll = if c.picked() is .Some(m) { text_at(cursor(m), "type") == "poll" } else { false }
+    c.say(if poll { POLL_KEYS } else { PICK_KEYS })
+}
+
+/// Chooses answer `n` of the picked poll, or takes it back; with one allowed it replaces the last.
+priv fn Chat.vote(mut c: Chat, m: std.json.Cursor, n: u64) {
+    let poll = cursor(raw_at(m, "poll"))
+    let answers = list_at(poll, "answers")
+    if n > answers.len() { return }
+    let chosen: Vec<str> = []
+    let single = number_at(poll, "max") <= 1
+    for i in 0..answers.len() {
+        let a = cursor(answers[i])
+        let mine = flag_at(a, "mine")
+        let wanted = if i + 1 == n { !mine } else { mine && !single }
+        if wanted { chosen.push(quote("${i + 1}")) }
+    }
+    c.ask("vote", c.open.clone(), room_args(c.open, ",\"event\":${quote(c.pick)},\"choice\":[${std.text.join(chosen, ",")}]"))
+    c.say("Voting")
+}
+
+const PICK_KEYS: str = "r reply  a react  u unreact  e edit  d delete  s save  v view  t thread  p pin  P unpin  Esc back"
+const POLL_KEYS: str = "1-9 vote  x end the poll  r reply  a react  t thread  p pin  d delete  Esc back"
 
 /// A key while a message is picked.
 priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
@@ -439,7 +549,14 @@ priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
     let sure = c.sure
     c.sure = false
     let target = room_args(c.open, ",\"event\":${quote(id)}")
-    if code == terminal.KEY_UP || code == 'k' { c.pick_by(false)
+    let poll = text_at(m, "type") == "poll"
+    if poll && code >= '1' && code <= '9' { c.vote(m, (code - '0').to_u64())
+    } else if poll && code == 'x' {
+        c.ask("end_poll", c.open.clone(), target)
+        c.say("Working")
+    } else if code == 'v' {
+        if text_at(m, "type") == "image" { c.open_view(id) } else { c.warn("This message has no picture") }
+    } else if code == terminal.KEY_UP || code == 'k' { c.pick_by(false)
     } else if code == terminal.KEY_DOWN || code == 'j' { c.pick_by(true)
     } else if code == 'r' { c.compose(.Reply(id), "")
     } else if code == 'a' { c.compose(.React(id), "")
@@ -481,7 +598,8 @@ priv fn Chat.compose(mut c: Chat, move draft: Draft, text: str) {
 
 /// One step back: from a panel, a pick, a draft, some text, then the pane.
 priv fn Chat.back(mut c: Chat) {
-    if !c.panel.is_empty() { c.panel = []
+    if !c.view.is_empty() { c.view = ""
+    } else if !c.panel.is_empty() { c.panel = []
     } else if !c.pick.is_empty() { c.pick = ""
     } else if c.draft != .Message {
         c.draft = .Message
@@ -505,7 +623,7 @@ Keys
 Commands
   /join ROOM   /leave   /dm @USER   /invite @USER   /topic TEXT
   /kick @USER   /ban @USER   /unban @USER
-  /threads   /pins   /file PATH
+  /threads   /pins   /file PATH   /poll QUESTION | ANSWER | ANSWER
   /profile [@USER]   /name NEW NAME   /avatar PATH
   /devices [@USER]   /verify [@USER]
   //text sends a message that starts with a slash
@@ -540,6 +658,10 @@ priv fn Chat.command(mut c: Chat, line: str) {
         return
     } else if one_of(name, ["/invite", "/kick", "/ban", "/unban"]) && given {
         c.ask(name[1..name.len()].clone(), room, room_args(room, ",\"user\":${quote(rest)}"))
+    } else if name == "/poll" && rest.split("|").len() > 2 {
+        let parts = [part.trim() for part in rest.split("|")]
+        let answers = [quote(parts[i]) for i in 1..parts.len()]
+        c.ask("poll", room, room_args(room, ",\"question\":${quote(parts[0])},\"answer\":[${std.text.join(answers, ",")}]"))
     } else if name == "/leave" && !given { c.ask("leave", room, room_args(room))
     } else if name == "/topic" { c.ask("set_room", room, room_args(room, ",\"topic\":${quote(rest)}"))
     } else if name == "/file" && given { c.ask("send_file", room, room_args(room, ",\"path\":${quote(rest)}${c.thread_arg()}"))
@@ -611,6 +733,12 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
     if ev is terminal.Event.Focus { gained } {
         c.focused = gained
         return .None
+    }
+    if ev is terminal.Event.Resize { cols, rows, width, height, .. } {
+        if cols > 0 && rows > 0 && width >= cols && height >= rows { c.cell = Size { w: (width / cols).to_u64(), h: (height / rows).to_u64() } }
+        // A picture made for the old size would lie across the new layout.
+        c.view = ""
+        return .Redraw
     }
     let terminal.Event.Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
@@ -708,8 +836,7 @@ pub fn rows(c: Chat, width: u64) -> Vec<Row> {
             out.push(Row { text: "  $line", look: .Body, event: event.clone() })
         }
         if c.pictures.get_view(event) is .Some(p) {
-            // Two rows of pixels share a line of text.
-            for i in 0..(p.height + 1) / 2 { out.push(Row { text: "", look: .Image, event: event.clone(), line: i }) }
+            for i in 0..p.lines() { out.push(Row { text: "", look: .Image, event: event.clone(), line: i }) }
         }
         let reactions = raw_at(m, "reactions")
         if reactions != "null" {
@@ -742,7 +869,7 @@ pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(body) }) { mut v =>
             if list { draw_rooms(c, mut v, th, list_width, body) }
-            if !narrow || !list { draw_chat(mut c, mut v, th, chat_width, body) }
+            if !narrow || !list { draw_chat(mut c, mut v, th, chat_width, body, if narrow { 0 } else { ROOMS_WIDTH.to_u64() }) }
         }
         let pen = if c.failed { th.danger } else { th.quiet }
         let asked = if c.verifying is .Some(flow) {
@@ -778,7 +905,7 @@ priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, hei
     }
 }
 
-priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
+priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16, left: u64) {
     v.col(tui.Box { width: .Fixed(width), height: .Fill, padding: .x(1), clip: true }) { mut v =>
         let inner = width.to_u64() - std.num.min(width.to_u64(), 2)
         let title = if c.title.is_empty() { "vena" } else {
@@ -800,7 +927,10 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
                 return
             }
         }
-        if !c.panel.is_empty() {
+        c.pane_size = Size { w: inner, h: space }
+        c.pane_at = Size { w: left + 1, h: 1 }
+        if !c.view.is_empty() { draw_view(c, mut v, th, space)
+        } else if !c.panel.is_empty() {
             for i in 0..std.num.min(c.panel.len(), space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
             v.spacer(.Fixed(1), .Fill)
         } else { draw_messages(mut c, mut v, th, inner, space) }
@@ -814,6 +944,19 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         c.input.sync_scroll(width - std.num.min(width, 4), 1)
         let border = if c.draft == .Message { th.border_focus } else { th.warn.foreground }
         tui.text_input_themed(mut v, "input", mut c.input, hint, tui.TextInputOptions { border: .Rounded, height: .Fixed(3), border_color: border })
+    }
+}
+
+/// The large picture. For Sixel the pane is painted in another color and left empty: the picture
+/// goes on top of it, and closing it repaints every cell, which takes the picture away.
+priv fn draw_view(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, space: u64) {
+    v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), background: th.sunken, clip: true }) { mut v =>
+        if c.pictures.get_view(large(c.view)) is .Some(p) {
+            if p.width == 0 { v_text(mut v, "Loading", th.quiet) }
+            if p.sixel.is_empty() {
+                for i in 0..std.num.min(p.lines(), space) { draw_line(mut v, p, i) }
+            }
+        }
     }
 }
 
@@ -875,14 +1018,17 @@ priv fn Chat.load_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, in
         let seen = false
         for i in first..last { if all[i].event == id { seen = true } }
         if !seen { continue }
-        c.pictures.insert(id.clone(), Picture { width: 0, height: 0, pixels: [] })
-        let width = std.num.clamp(inner - std.num.min(inner, 4), 2, 48)
-        c.ask("preview", id, room_args(c.open, ",\"event\":${quote(id)},\"width\":$width,\"height\":28"))
+        c.ask_picture(id, id, std.num.clamp(inner - std.num.min(inner, 4), 2, 48), 14)
     }
 }
 
-/// One line of a picture: each cell shows two pixels, the upper as ink and the lower as ground.
+/// One line of a picture. In blocks each cell shows two pixels, the upper as ink and the lower as ground.
 priv fn draw_line(mut v: tui.View<Msg>, p: Picture, line: u64) {
+    if p.kitty > 0 {
+        let ink = tui.Color.rgb((p.kitty >> 16 & 255).to_u8(), (p.kitty >> 8 & 255).to_u8(), (p.kitty & 255).to_u8())
+        v.text("  ${kitty_row(line, p.width)}", tui.TextOptions { foreground: ink, height: .Fixed(1) })
+        return
+    }
     v.rich(tui.TextOptions { height: .Fixed(1) }) { mut v =>
         v.span("  ")
         let x: u64 = 0
@@ -911,6 +1057,10 @@ priv fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Std
         let out = std.bytes.Bytes.new()
         if !terminal.write_notification(mut out, caps.notify, caps.mux, title, body, 1) { out.push_byte(7) }
         try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => c.notify = false }
+    }
+    let direct = std.mem.take(mut c.direct)
+    if !direct.is_empty() {
+        try { std.sys.Stdio.write_out(direct)? } catch { std.sys.IoError { .. } => c.images = false }
     }
     let requests = std.mem.take(mut c.outbox)
     for r in requests { submit(r.tag, r.op, r.args, Policy {}) }
@@ -953,6 +1103,7 @@ pub fn run_tui(argv: Vec<str>) -> u8 needs {
     let done = std.sync.Atomic.new(false)
     let chat = Chat.new(now())
     chat.images = !flag_at(options, "no_images")
+    chat.graphics = graphics_of(caps)
     chat.notify = !flag_at(options, "no_notify")
     let status: i32 = 0
     follow("{}", Policy {})
@@ -964,16 +1115,23 @@ pub fn run_tui(argv: Vec<str>) -> u8 needs {
             { mut c, mut v =>
                 draw(mut c, mut v)
                 c.flush(caps)
+                if c.sixel_due {
+                    // Comes back once this frame is on screen.
+                    c.sixel_due = false
+                    let _ = inbox.try_send(.Painted)
+                    let _ = waker.wake()
+                }
             },
             { mut c, move msg =>
                 c.now = now()
                 match move msg {
                     .Bridge(json) => c.on_event_json(json),
                     .Open(at) => c.open_room(at),
+                    .Painted => c.on_painted(),
                     .Pick(event) => {
                         c.panel = []
                         c.pick = event
-                        c.say(PICK_KEYS)
+                        c.say_keys()
                     },
                 }
                 c.flush(caps)
@@ -989,6 +1147,7 @@ pub fn run_tui(argv: Vec<str>) -> u8 needs {
         std.sync.Channel.close(inbox)
         std.tasks.Task.join_ok(move pumping)
     }
+    if chat.sent_pictures > 0 { let _ = say(KITTY_CLEAR) }
     Bridge.close()
     if status == 0 { 0 } else { 1 }
 }

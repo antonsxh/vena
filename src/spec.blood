@@ -175,6 +175,42 @@ pub fn ops() -> Vec<Op> {
             params: [room_arg(), event_arg(), opt("key", .Text, "Only this emoji; all of yours by default")]
         },
         Op {
+            name: "poll"
+            help: "Ask a room a question with answers to choose from."
+            effect: .Write
+            params: [
+                room_arg(),
+                arg("question", "The question"),
+                Param { name: "answer", kind: .List, help: "An answer to offer; 2 to 20", required: true },
+                opt("max", .Number, "How many answers each person may choose; 1 by default"),
+                opt("secret", .Flag, "Show the votes only when the poll has ended"),
+            ]
+        },
+        Op {
+            name: "poll_results"
+            help: "Show a poll with its votes, whether it has ended, and what you chose."
+            effect: .Read
+            params: [room_arg(), arg("event", "Event ID of the poll")]
+        },
+        Op {
+            name: "vote"
+            help: "Vote in a poll. A new vote replaces your last one; without `choice` it takes it back."
+            effect: .Write
+            idempotent: true
+            params: [
+                room_arg(),
+                arg("event", "Event ID of the poll"),
+                opt("choice", .List, "An answer, by its text or its number from 1"),
+            ]
+        },
+        Op {
+            name: "end_poll"
+            help: "End a poll you started. Later votes do not count."
+            effect: .Write
+            idempotent: true
+            params: [room_arg(), arg("event", "Event ID of the poll")]
+        },
+        Op {
             name: "redact"
             help: "Delete a message or reaction for everyone. Cannot be undone."
             effect: .Destroy
@@ -349,8 +385,10 @@ pub fn ops() -> Vec<Op> {
             params: [
                 Param { name: "user", kind: .Text, help: "Full user ID like @name:server, or the name alone with --homeserver", positional: true },
                 opt("homeserver", .Text, "Server name or URL, when it differs from the user ID's"),
+                opt("oauth", .Flag, "Show a code to confirm in a browser on any device, for servers with OAuth"),
                 opt("sso", .Flag, "Log in through a browser on this computer"),
                 opt("device_name", .Text, "Name of this device in your session list"),
+                opt("classic_sync", .Flag, "Do not use sliding sync, even where the server has it"),
             ]
         },
         Op {
@@ -359,6 +397,13 @@ pub fn ops() -> Vec<Op> {
             effect: .Write
             tool: false
             params: []
+        },
+        Op {
+            name: "sign_out"
+            help: "End the session of other devices of yours. The password comes from VENA_PASSWORD or standard input."
+            effect: .Destroy
+            tool: false
+            params: [Param { name: "device", kind: .List, help: "Device ID, as in `devices`", required: true }]
         },
         Op {
             name: "create_recovery"

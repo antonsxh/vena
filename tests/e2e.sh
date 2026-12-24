@@ -32,8 +32,9 @@ groups=(
     "errors conversation sending_twice inbox wait"
     "files many_processes killed_host rooms profile"
     "mcp mcp_limits recovery threads"
-    "listen tui spaces"
+    "listen tui spaces polls classic_sync"
     "verification moderation"
+    "qr_verification sign_out"
 )
 # A test in no group would never run, and nobody would notice.
 missing=$(comm -23 <(grep -oP '^def test_\K\w+' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))

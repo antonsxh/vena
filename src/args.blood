@@ -82,8 +82,9 @@ pub fn parse_args(op: Op, argv: Vec<str>) -> str fails { Usage } {
         if p.positional && !given && at < words.len() {
             values.insert(p.name.clone(), quote(words[at]))
             at += 1
-        } else if p.required && !given {
-            fail Usage { message: "`${op.name}` needs <${p.name}>: ${p.help}" }
+        } else if p.required && !given && !lists.contains(p.name) {
+            let shown = if p.positional { "<${p.name}>" } else { "--${p.name.replace("_", "-")}" }
+            fail Usage { message: "`${op.name}` needs $shown: ${p.help}" }
         }
     }
     if at < words.len() {
@@ -128,7 +129,8 @@ pub fn check_args(op: Op, args: str) fails { Usage } {
         if p.kind == .Text { checked_choice(p, field.value.as_str() ?? "")? }
     }
     for p in op.params {
-        if p.required && text_at(c, p.name).is_empty() {
+        let missing = if p.kind == .List { list_at(c, p.name).is_empty() } else { text_at(c, p.name).is_empty() }
+        if p.required && missing {
             fail Usage { message: "`${p.name}` is required: ${p.help}" }
         }
     }

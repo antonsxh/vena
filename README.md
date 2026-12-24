@@ -36,6 +36,15 @@ vena wait --room "Release" --after "$event" --timeout 600 | jq -r .message.body
 
 Vena (Latin for *vein*) is written in [Blood](https://github.com/anomalyco/blood), a young language, hence the name. Matrix itself, encryption included, comes from [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk), linked in as a static library.
 
+## Install
+
+[Releases](https://github.com/antonsxh/vena/releases) have a ready program for Linux on x86-64 (glibc 2.38 or newer, as in Ubuntu 24.04 and Debian 13, and a processor from about 2015 on):
+
+```sh
+tar -xzf vena-v*-linux-x86_64.tar.gz
+install -Dm755 vena-v*-linux-x86_64/vena ~/.local/bin/vena
+```
+
 ## Build
 
 You need Blood 0.0.22, Rust 1.100 and Clang 16 or newer. The first build compiles the whole SDK and takes several minutes.
@@ -58,7 +67,12 @@ vena tui
 
 On a new account without a recovery key, `create-recovery` makes one and prints it once. Keep it: without it, a new device cannot read old encrypted messages.
 
-`login --sso --homeserver example.org` logs in through a browser on the same computer.
+Other ways in, for servers that keep passwords to themselves:
+
+```sh
+vena login --oauth --homeserver matrix.org     # shows a code to confirm on any device, such as your phone
+vena login --sso --homeserver example.org      # through a browser on this computer
+```
 
 ## For agents
 
@@ -102,6 +116,8 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 | `a` | react | `s` | save its file |
 | `u` | take your reaction back | `p` / `P` | pin / unpin |
 | `e` | edit, if it is yours | `d` `d` | delete for everyone |
+| `1`-`9` | vote in a poll | `x` | end your poll |
+| `v` | view its picture large | | |
 
 <p align="center">
   <img src="assets/tui-picture.svg" alt="A photo of a sunset in the vena TUI, drawn with colored blocks" width="760">
@@ -109,7 +125,8 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 
 - **Spaces:** Shift-Tab goes through them.
 - **Threads and pins:** `/threads` and `/pins` list them. Esc always goes one step back.
-- **Pictures** appear in the conversation as colored half blocks, in any terminal with true color. `--no-images` leaves them out.
+- **Pictures** appear in the conversation: in full resolution in Kitty and Ghostty, as colored blocks in any other terminal with true color. `v` opens one large, and in terminals with Sixel (foot, WezTerm, iTerm2, Konsole, Windows Terminal) that is in full resolution too. `--no-images` leaves them out.
+- **Polls:** `/poll Lunch? | Soup | Salad` asks, and digits vote.
 - **Notifications** follow your account's push rules and go to the terminal, which passes them to the desktop if it can and rings its bell if not. `--no-notify` turns them off.
 - `/help` lists the commands, among them `/verify`, `/devices`, `/profile` and `/ban`.
 
@@ -120,6 +137,9 @@ vena devices            # yours, and which of them are verified
 vena verify             # compare emoji with your other device
 vena verify @friend:example.org
 vena verify --wait      # the other side starts
+vena verify --qr        # show a QR code for the other device to scan
+vena verify --scan      # read the other device's QR code from a screenshot
+vena sign-out --device ABCDEFGHIJ
 ```
 
 It works in the TUI as well, with `/verify`. Agents cannot do it: whoever says the emoji match vouches for it.
@@ -145,17 +165,15 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), readab
 ```sh
 ./build.sh test   # unit tests
 tests/e2e.sh      # everything else, against a Synapse it starts itself (pip install matrix-synapse)
+tests/oauth.sh    # logging in with OAuth; needs PostgreSQL and Matrix Authentication Service
 ```
 
-Both run on every push. `tests/e2e.py` runs single tests against a homeserver of your choice.
+All of them run on every push. `tests/e2e.py` runs single tests against a homeserver of your choice.
 
-## Not there yet
+## Good to know
 
-- Verifying with a QR code, and signing out other devices.
-- Logging in to servers that offer only OAuth 2.0, without passwords or SSO.
-- Sliding sync: the first sync of a large account takes a while.
-- Calls and polls.
-- Pictures in full resolution (Kitty graphics, Sixel).
+- **Sliding sync** is used where the server has it, which makes logging in to a large account fast. Other servers get the classic sync, and so does `login --classic-sync`.
+- **No calls.** Vena is for text, and stays that way.
 
 Blood is pre-alpha, and so is this. The compiler version is pinned in `package.blood`.
 
