@@ -20,6 +20,7 @@ use matrix_sdk::{
         },
     },
     config::{RequestConfig, SyncSettings},
+    cross_process_lock::CrossProcessLockConfig,
     deserialized_responses::TimelineEvent,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
@@ -239,6 +240,9 @@ async fn build(
     };
     builder
         .sqlite_store_with_config_and_cache_path(store, None::<&Path>)
+        // The lock of `Host` keeps other processes out. The SDK would guard against them as well, by
+        // writing to the database, and waiting for the disk, at every use of what it caches.
+        .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .user_agent(concat!("vena/", env!("CARGO_PKG_VERSION")))
         .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
         .sliding_sync_version_builder(sync)
