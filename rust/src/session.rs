@@ -428,6 +428,11 @@ impl Session {
         }
     }
 
+    /// Whether `ready` has nothing left to wait for.
+    pub fn is_ready(&self) -> bool {
+        matches!(*self.sync.borrow(), Sync::Ready)
+    }
+
     /// To be called before something is sent to `room`. The first message into an encrypted room
     /// waits until the devices of its members are known. The SDK asks for them, but for a member
     /// without any it goes on waiting for a question that only the next round of the sync sends,
