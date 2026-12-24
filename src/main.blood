@@ -108,7 +108,8 @@ TUI options:
   --no-notify       do not notify about new messages
 
 Everywhere:
-  --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena)
+  --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena,
+                    on Windows the folder vena in %LOCALAPPDATA%)
   --json, --human   choose the output; JSON is the default when it is not a terminal
 
 Exit status: 0 done, 2 wrong arguments, 3 log in first, 4 not found, 5 not allowed,
@@ -160,6 +161,8 @@ priv fn data_dir(g: Globals) -> str needs { std.sys.Env } fails { Usage } {
     if !g.home.is_empty() { return g.home.clone() }
     if std.sys.Env.var_non_empty("VENA_HOME") is .Some(dir) { return dir }
     if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dir) { return std.path.join(dir, "vena") }
+    // Only Windows has it, and there the profile keeps it from other users.
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(dir) { return std.path.join(dir, "vena") }
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
         fail Usage { message: "HOME is not set; use --home" }
     }

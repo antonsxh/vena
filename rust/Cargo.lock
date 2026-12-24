@@ -3998,7 +3998,9 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "color_quant",
+ "dunce",
  "futures-util",
+ "getrandom 0.4.4",
  "image",
  "matrix-sdk",
  "mime_guess",

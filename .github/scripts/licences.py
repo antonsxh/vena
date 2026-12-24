@@ -3,9 +3,11 @@
 import json, subprocess, sys
 from pathlib import Path
 
+host = next(line.split()[1] for line in subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
+            if line.startswith("host:"))
 meta = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "rust/Cargo.toml",
-     "--filter-platform", "x86_64-unknown-linux-gnu"]))
+     "--filter-platform", host]))
 print("Vena links the following libraries. The source of each is at the address given.\n")
 texts = {}
 for package in sorted(meta["packages"], key=lambda p: p["name"]):

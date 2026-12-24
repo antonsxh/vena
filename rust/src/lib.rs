@@ -7,6 +7,7 @@ mod error;
 mod host;
 mod ops;
 mod picture;
+mod platform;
 mod session;
 mod timeline;
 mod verify;

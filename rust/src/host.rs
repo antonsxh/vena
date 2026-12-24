@@ -1,10 +1,10 @@
 //! Who owns the stores. The crypto store must have one writer, so the first process to need the
-//! account takes a file lock, syncs, and serves the others over a Unix socket in the data folder.
+//! account takes a file lock, syncs, and serves the others over a socket in the data folder (a named
+//! pipe on Windows).
 //! When it exits, the next process to make a call takes over.
 
 use std::{
     fs::File,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -17,7 +17,6 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::{Mutex, Notify, RwLock, broadcast, watch},
     time::{Instant, sleep, timeout},
 };
@@ -25,6 +24,7 @@ use tokio::{
 use crate::{
     error::{OpError, envelope},
     ops,
+    platform::{self, Listener, Stream},
     session::Session,
 };
 
@@ -98,7 +98,7 @@ fn socket_path(data_dir: &Path) -> PathBuf {
 
 enum Link {
     Here(Arc<Host>),
-    There(UnixStream),
+    There(Stream),
 }
 
 /// This process's view of the account, whether it hosts it or not.
@@ -111,8 +111,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(data_dir: PathBuf, events: mpsc::Sender<Value>) -> Result<Self, OpError> {
-        std::fs::create_dir_all(&data_dir)?;
-        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
+        platform::private_dir(&data_dir)?;
         Ok(Self { data_dir, host: Mutex::new(None), events, closing: watch::channel(false).0 })
     }
 
@@ -123,15 +122,12 @@ impl Engine {
             return Ok(Link::Here(host.clone()));
         }
         loop {
-            if let Ok(stream) = UnixStream::connect(socket_path(&self.data_dir)).await {
+            if let Ok(stream) = platform::connect(&socket_path(&self.data_dir)).await {
                 return Ok(Link::There(stream));
             }
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .open(self.data_dir.join("host.lock"))?;
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            let lock = platform::private(&mut options).open(self.data_dir.join("host.lock"))?;
             if lock.try_lock().is_ok() {
                 let started = start(self.data_dir.clone(), lock).await?;
                 *host = Some(started.clone());
@@ -239,13 +235,13 @@ impl Engine {
     }
 }
 
-async fn write_line(stream: &mut UnixStream, value: &Value) -> std::io::Result<()> {
+async fn write_line(stream: &mut Stream, value: &Value) -> std::io::Result<()> {
     let mut line = value.to_string();
     line.push('\n');
     stream.write_all(line.as_bytes()).await
 }
 
-async fn ask(mut stream: UnixStream, request: &Value) -> Option<Value> {
+async fn ask(mut stream: Stream, request: &Value) -> Option<Value> {
     write_line(&mut stream, request).await.ok()?;
     let line = BufReader::new(stream).lines().next_line().await.ok()??;
     serde_json::from_str(&line).ok()
@@ -269,8 +265,7 @@ async fn start(data_dir: PathBuf, lock: File) -> Result<Arc<Host>, OpError> {
     // We hold the lock, so a socket left here belongs to nobody.
     let _ = std::fs::remove_file(&path);
     // A path too long for a socket leaves this process working, only without sharing.
-    if let Ok(listener) = UnixListener::bind(&path) {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    if let Ok(listener) = Listener::bind(&path) {
         let task = tokio::spawn(accept(host.clone(), listener));
         *host.acceptor.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
@@ -293,13 +288,13 @@ async fn start(data_dir: PathBuf, lock: File) -> Result<Arc<Host>, OpError> {
     }
 }
 
-async fn accept(host: Arc<Host>, listener: UnixListener) {
-    while let Ok((stream, _)) = listener.accept().await {
+async fn accept(host: Arc<Host>, mut listener: Listener) {
+    while let Ok(stream) = listener.accept().await {
         tokio::spawn(serve(host.clone(), stream));
     }
 }
 
-async fn serve(host: Arc<Host>, stream: UnixStream) {
+async fn serve(host: Arc<Host>, stream: Stream) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     let Ok(1..) = stream.read_line(&mut line).await else { return };
@@ -324,5 +319,7 @@ async fn serve(host: Arc<Host>, stream: UnixStream) {
     }
     let _serving = Serving::new(&host);
     let reply = envelope(ops::run(&host, &request).await);
-    let _ = write_line(&mut stream, &reply).await;
+    if write_line(&mut stream, &reply).await.is_ok() {
+        platform::delivered(stream).await;
+    }
 }
