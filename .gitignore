@@ -3,3 +3,4 @@
 /rust/target/
 /native/
 *.o
+__pycache__/
