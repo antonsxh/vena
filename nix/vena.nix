@@ -22,8 +22,9 @@ let
     cargoLock.lockFile = ../rust/Cargo.lock;
     nativeBuildInputs = [ cmake ];
     dontUseCmakeConfigure = true;
-    # nixpkgs asks for its own build of the cryptography; vena is tested with the bundled one.
-    preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
+    # nixpkgs asks for the system's cryptography and SQLite; vena is tested with the bundled ones,
+    # which end up inside the library.
+    preBuild = "unset AWS_LC_SYS_USE_SYSTEM LIBSQLITE3_SYS_USE_PKG_CONFIG";
     # CI runs the tests; here they would compile the crate a second time.
     doCheck = false;
   };
