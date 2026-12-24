@@ -385,7 +385,8 @@ pub fn ops() -> Vec<Op> {
             params: [
                 Param { name: "user", kind: .Text, help: "Full user ID like @name:server, or the name alone with --homeserver", positional: true },
                 opt("homeserver", .Text, "Server name or URL, when it differs from the user ID's"),
-                opt("oauth", .Flag, "Show a code to confirm in a browser on any device, for servers with OAuth"),
+                opt("oauth", .Flag, "For servers with OAuth: show a code to confirm in a browser on any device, or an address for this computer where the server has no codes"),
+                opt("browser", .Flag, "With --oauth: always through a browser on this computer, without a code"),
                 opt("sso", .Flag, "Log in through a browser on this computer"),
                 opt("device_name", .Text, "Name of this device in your session list"),
                 opt("classic_sync", .Flag, "Do not use sliding sync, even where the server has it"),

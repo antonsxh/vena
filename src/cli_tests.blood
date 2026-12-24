@@ -128,4 +128,6 @@ test "a browser login shows the address and the code, cleaned" {
     let steps = browser_steps(cursor(r#"{"kind":"oauth","url":"https://a.b/x","code":"AB\u001b[2J12","qr":["1"]}"#))
     assert steps.contains("https://a.b/x") && steps.contains("AB") && !steps.contains("[2J12\u{1b}")
     assert !steps.contains("AB\u{1b}")
+    let here = browser_steps(cursor(r#"{"kind":"browser","url":"https://a.b/authorize"}"#))
+    assert here.contains("on this computer") && here.contains("https://a.b/authorize") && !here.contains("code")
 }

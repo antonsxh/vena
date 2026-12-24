@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 port=${PORT:-8118}
+export CAS_PORT=$((port + 2))
 work=$(mktemp -d "${TMPDIR:-/tmp}/vena-hs-XXXXXX")
 
 # Two servers, because one Synapse is one process and would keep all the groups waiting.
@@ -25,6 +26,11 @@ rc_room_creation: {per_second: 1000, burst_count: 1000}
 rc_joins: {local: {per_second: 1000, burst_count: 1000}}
 rc_invites: {per_room: {per_second: 1000, burst_count: 1000}, per_user: {per_second: 1000, burst_count: 1000}}
 LIMITS
+    # Both would send people to the same provider, but only one test logs in with it.
+    cat >>"$hs/hs.yaml" <<SSO
+public_baseurl: http://localhost:$((port + n))/
+cas_config: {enabled: true, server_url: "http://127.0.0.1:$CAS_PORT"}
+SSO
     (cd "$hs" && exec synapse_homeserver --config-path hs.yaml) >"$hs/hs.log" 2>&1 &
     servers+=($!)
 done
@@ -44,7 +50,7 @@ groups=(
     "qr_verification sign_out"
     "unverified_senders"
     "identity_change"
-    "accounts"
+    "accounts sso"
 )
 # A test in no group would never run, and nobody would notice.
 missing=$(comm -23 <(grep -oP '^def test_\K\w+' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))

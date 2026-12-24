@@ -5,13 +5,17 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import json, os, pty, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
+import html, json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BIN = str(Path(__file__).resolve().parent.parent / "vena")
 SERVER, U1, P1, U2, P2 = sys.argv[1:6]
 WORK = Path(tempfile.mkdtemp(prefix="vena-"))
+
+
+class Skip(Exception):
+    """This homeserver cannot do what the test needs."""
 
 
 class Account:
@@ -294,6 +298,59 @@ def test_unverified_senders(a, b, room):
     assert m.data(waiting)[1]["message"]["body"] == "trust me"
     m.close()
     fresh.ok("logout")
+
+
+def test_sso(a, b, room):
+    """A browser goes from the homeserver to a tiny identity provider (CAS) and back to vena."""
+    if "CAS_PORT" not in os.environ:
+        raise Skip("needs a homeserver with single sign-on, as tests/e2e.sh sets up")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            if url.path.endswith("/login"):
+                # Everyone is let in as Grace.
+                self.send_response(302)
+                self.send_header("Location", f"{query['service']}&ticket=T-1")
+                self.end_headers()
+                return
+            assert query["ticket"] == "T-1"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<cas:serviceResponse xmlns:cas='http://www.yale.edu/tp/cas'><cas:authenticationSuccess>"
+                             b"<cas:user>grace</cas:user></cas:authenticationSuccess></cas:serviceResponse>")
+
+        def log_message(self, *args):
+            pass
+
+    provider = ThreadingHTTPServer(("127.0.0.1", int(os.environ["CAS_PORT"])), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    grace = Account("grace", "@grace:localhost", "")
+    login = subprocess.Popen(grace.cmd("login", "--sso", "--homeserver", SERVER), text=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        step = json.loads(login.stderr.readline())
+        assert (step["type"], step["kind"]) == ("login", "sso"), step
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        page = browser.open(step["url"], timeout=20).read().decode()
+        # The homeserver asks before it hands the account to a program it does not know.
+        back = [html.unescape(link) for link in re.findall(r'href="([^"]+)"', page) if "loginToken=" in link]
+        assert back, page
+        assert b"complete" in browser.open(back[0], timeout=20).read()
+        out, err = login.communicate(timeout=30)
+    finally:
+        login.kill()
+        provider.shutdown()
+    assert login.returncode == 0, (out, err)
+    status = json.loads(out)
+    assert (status["user_id"], status["device_verified"]) == (grace.user, True), status
+    a.ok("invite", room, grace.user)
+    grace.ok("join", room)
+    assert grace.ok("send", room, "hello from the browser")["encrypted"]
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    grace.ok("logout")
 
 
 def test_identity_change(a, b, room):
@@ -668,20 +725,23 @@ def main():
             assert status["user_id"] == account.user and status["synced"], status
     wanted = sys.argv[6:]
     tests = [(n[5:], f) for n, f in globals().items() if n.startswith("test_") and (not wanted or n[5:] in wanted)]
-    failed = 0
+    failed = skipped = 0
     # Each test has a room of its own, but the tests share two accounts and look at who hosts them.
     for name, test in tests:
         started = time.time()
         try:
             test(a, b, new_room(a, b))
             print(f"ok    {name}  {time.time() - started:.1f}s", flush=True)
+        except Skip as e:
+            skipped += 1
+            print(f"skip  {name}  {e}", flush=True)
         except Exception as e:
             failed += 1
             print(f"FAIL  {name}  line {e.__traceback__.tb_next.tb_lineno}: {type(e).__name__}: {e}", flush=True)
     for account in (a, b):
         account.ok("logout")
         assert not list(account.home.glob("store-*")) and not (account.home / "session.json").exists()
-    print(f"{len(tests) - failed} of {len(tests)} passed; logged out cleanly")
+    print(f"{len(tests) - failed - skipped} of {len(tests)} passed; logged out cleanly")
     sys.exit(failed > 0)
 
 

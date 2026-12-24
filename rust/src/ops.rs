@@ -589,7 +589,7 @@ async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
         .hint("`vena logout` first, or log in beside it with `vena --account NAME login`"));
     }
     let credentials = if args.flag("oauth") {
-        Credentials::OAuth
+        Credentials::OAuth { browser: args.flag("browser") }
     } else if args.flag("sso") {
         Credentials::Sso
     } else if let Some(token) = args.str("token") {

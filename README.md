@@ -71,8 +71,11 @@ Other ways in, for servers that keep passwords to themselves:
 
 ```sh
 vena login --oauth --homeserver matrix.org     # shows a code to confirm on any device, such as your phone
-vena login --sso --homeserver example.org      # through a browser on this computer
+vena login --oauth --browser --homeserver matrix.org   # through a browser on this computer
+vena login --sso --homeserver example.org      # the same, for servers with single sign-on
 ```
+
+Where a server has OAuth but no codes, `--oauth` goes through the browser by itself. The browser has to run on the same computer, because it brings the answer back to a local port.
 
 ## For agents
 
@@ -214,6 +217,8 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and fu
 tests/e2e.sh      # everything else, against a Synapse it starts itself (pip install matrix-synapse)
 tests/oauth.sh    # logging in with OAuth; needs PostgreSQL and Matrix Authentication Service
 ```
+
+Single sign-on is tested with a stub of a CAS provider behind a real Synapse, not with a commercial one.
 
 All of them run on every push. `tests/e2e.py` runs single tests against a homeserver of your choice.
 

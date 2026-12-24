@@ -213,6 +213,7 @@ priv fn run_op(op: Op, argv: Vec<str>, json: bool) -> u8 needs { Bridge, std.sys
         args = replace_text(args, "body", read_stdin()?)
     }
     let browser = flag_at(cursor(args), "sso") || flag_at(cursor(args), "oauth")
+    if op.name == "login" && flag_at(cursor(args), "browser") && !flag_at(cursor(args), "oauth") { fail Usage { message: "`--browser` goes with --oauth; --sso always uses a browser" } }
     if op.name == "login" && browser { return login_in_browser(args, json) }
     if op.name == "sign_out" { args = with_field(args, "password", secret("VENA_PASSWORD", "Password: ")?) }
     if op.name == "login" {
@@ -256,7 +257,7 @@ priv fn login_in_browser(args: str, json: bool) -> u8 needs { Bridge, std.sys.Cl
 
 pub fn browser_steps(c: std.json.Cursor) -> str {
     let url = one_line(text_at(c, "url"))
-    if text_at(c, "kind") == "sso" { return "Open this address in a browser on this computer:\n\n  $url\n" }
+    if text_at(c, "kind") != "oauth" { return "Open this address in a browser on this computer:\n\n  $url\n" }
     let code = std.text.join(qr_lines(qr_rows(c)), "\n")
     "$code\n\nScan this with a phone, or open the address on any device:\n\n  $url\n\nIt should show the code ${one_line(text_at(c, "code"))}. Waiting for you to confirm.\n"
 }

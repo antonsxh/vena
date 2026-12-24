@@ -23,7 +23,13 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
-        api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
+        api::client::{
+            discovery::get_authorization_server_metadata::v1::{
+                AuthorizationServerMetadata, GrantType,
+            },
+            filter::FilterDefinition,
+            sync::sync_events::v3::Filter,
+        },
         events::StateEventType,
         push::Action,
         serde::Raw,
@@ -34,6 +40,7 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
     sync::RoomUpdates,
+    utils::local_server::LocalServerBuilder,
 };
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
@@ -51,6 +58,7 @@ use crate::{
 
 /// The first sync of a large account is slow; later ones answer at once.
 const FIRST_SYNC: Duration = Duration::from_secs(300);
+const IN_BROWSER: Duration = Duration::from_secs(900);
 const LONG_POLL: Duration = Duration::from_secs(30);
 
 /// What is kept between runs, in `session.json`, readable by the user only.
@@ -166,8 +174,10 @@ pub enum Credentials {
     },
     Token(String),
     Sso,
-    /// Shows a code to confirm in a browser on any device.
-    OAuth,
+    /// Shows a code to confirm in a browser on any device, or uses one on this computer.
+    OAuth {
+        browser: bool,
+    },
 }
 
 /// 32 random bytes as hex.
@@ -301,15 +311,16 @@ impl Session {
                 }
                 Credentials::Sso => {
                     let events = events.clone();
-                    auth.login_sso(|url| async move {
-                        let _ = events
-                            .send(Arc::new(json!({ "type": "login", "kind": "sso", "url": url })));
-                        Ok(())
-                    })
-                    .initial_device_display_name(device_name)
-                    .await?;
+                    let login = auth
+                        .login_sso(|url| async move {
+                            let step = json!({ "type": "login", "kind": "sso", "url": url });
+                            let _ = events.send(Arc::new(step));
+                            Ok(())
+                        })
+                        .initial_device_display_name(device_name);
+                    in_browser(login.into_future()).await??;
                 }
-                Credentials::OAuth => oauth_login(&client, &events).await?,
+                Credentials::OAuth { browser } => oauth_login(&client, *browser, &events).await?,
             }
             let saved = Saved {
                 homeserver: client.homeserver().to_string(),
@@ -426,7 +437,7 @@ async fn needs_password_login(client: &Client) -> Result<(), OpError> {
     let error = OpError::new("invalid_args", "this server takes no passwords from other programs");
     let sso = types.iter().any(|flow| flow.login_type() == "m.login.sso");
     Err(if client.oauth().server_metadata().await.is_ok() {
-        error.hint("log in with `--oauth`, and confirm in a browser on any device")
+        error.hint("log in with `--oauth`, and confirm in a browser")
     } else if sso {
         error.hint("log in with `--sso`, through a browser on this computer")
     } else {
@@ -434,26 +445,44 @@ async fn needs_password_login(client: &Client) -> Result<(), OpError> {
     })
 }
 
-async fn oauth_login(
-    client: &Client,
-    events: &broadcast::Sender<Arc<Value>>,
-) -> Result<(), OpError> {
-    let failed = |e: &dyn std::error::Error| {
-        OpError::new("forbidden", format!("the login was not completed: {}", chain(e)))
-    };
+/// Whether the accounts of this server can be confirmed on any device with a code.
+fn has_device_codes(metadata: &AuthorizationServerMetadata) -> bool {
+    metadata.device_authorization_endpoint.is_some()
+        && metadata.grant_types_supported.contains(&GrantType::DeviceCode)
+}
+
+fn not_completed(e: &dyn std::error::Error) -> OpError {
+    OpError::new("forbidden", format!("the login was not completed: {}", chain(e)))
+}
+
+fn registration(grant: OAuthGrantType) -> Result<ClientRegistrationData, OpError> {
     let home = "https://github.com/antonsxh/vena".parse();
     let home = home.map_err(|_| OpError::new("internal", "the client address is no URL"))?;
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::DeviceCode],
-        Localized::new(home, []),
-    );
+    let mut metadata =
+        ClientMetadata::new(ApplicationType::Native, vec![grant], Localized::new(home, []));
     metadata.client_name = Some(Localized::new("Vena".to_owned(), []));
     let metadata = Raw::new(&metadata).map_err(|e| OpError::new("internal", e.to_string()))?;
-    let registration = ClientRegistrationData::new(metadata);
+    Ok(ClientRegistrationData::new(metadata))
+}
+
+/// With a code where the server has them, because that works from any device. Otherwise, or if
+/// `browser` says so, through a browser on this computer.
+async fn oauth_login(
+    client: &Client,
+    browser: bool,
+    events: &broadcast::Sender<Arc<Value>>,
+) -> Result<(), OpError> {
+    let metadata = client.oauth().server_metadata().await.map_err(|e| {
+        OpError::new("invalid_args", format!("this server has no OAuth: {}", chain(&e)))
+            .hint("`--sso` may work, or a password")
+    })?;
+    if browser || !has_device_codes(&metadata) {
+        return redirect_login(client, events).await;
+    }
+    let registration = registration(OAuthGrantType::DeviceCode)?;
     let login = client.oauth().login_with_device_code(None, Some(registration), None).await;
     let login = login.map_err(|e| {
-        failed(&e).hint("without device codes on the server, `--sso` may work, or a password")
+        not_completed(&e).hint("`--oauth --browser` logs in through a browser on this computer")
     })?;
     // The complete address carries the code already.
     let url = login.verification_uri_complete().unwrap_or(login.verification_uri());
@@ -462,7 +491,33 @@ async fn oauth_login(
         "qr": crate::verify::modules(url.as_str().as_bytes()),
     });
     let _ = events.send(Arc::new(step));
-    login.finish().await.map_err(|e| failed(&e))
+    login.finish().await.map_err(|e| not_completed(&e))
+}
+
+/// The browser comes back to a port of ours with a code, which only this login can use.
+async fn redirect_login(
+    client: &Client,
+    events: &broadcast::Sender<Arc<Value>>,
+) -> Result<(), OpError> {
+    let oauth = client.oauth();
+    let (address, answer) = LocalServerBuilder::new().spawn().await?;
+    let grant = OAuthGrantType::AuthorizationCode { redirect_uris: vec![address.clone()] };
+    let login = oauth.login(address, None, Some(registration(grant)?), None).build().await;
+    let login = login.map_err(|e| not_completed(&e))?;
+    let _ = events
+        .send(Arc::new(json!({ "type": "login", "kind": "browser", "url": login.url.as_str() })));
+    let query = in_browser(answer.into_future()).await?;
+    let query = query.ok_or_else(|| {
+        OpError::new("forbidden", "the browser came back without an answer from the server")
+    })?;
+    oauth.finish_login(query.into()).await.map_err(|e| not_completed(&e))
+}
+
+/// Waits for a person at a browser, but not for one who gave up: nobody else could log in then.
+async fn in_browser<T>(answer: impl Future<Output = T>) -> Result<T, OpError> {
+    timeout(IN_BROWSER, answer)
+        .await
+        .map_err(|_| OpError::new("timeout", "nobody finished the login in the browser"))
 }
 
 /// Writes renewed tokens down before they are used: the server forgets the old ones, so a crash in
@@ -713,6 +768,32 @@ pub async fn room_name(room: &Room) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codes_are_used_only_where_the_server_has_them() {
+        let server = |more: Value| {
+            let mut metadata = json!({
+                "issuer": "https://hs/", "authorization_endpoint": "https://hs/authorize",
+                "token_endpoint": "https://hs/token", "registration_endpoint": "https://hs/register",
+                "revocation_endpoint": "https://hs/revoke", "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+            });
+            metadata.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<AuthorizationServerMetadata>(metadata).unwrap()
+        };
+        assert!(!has_device_codes(&server(json!({}))));
+        let grants = json!([
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code"
+        ]);
+        assert!(!has_device_codes(&server(json!({ "grant_types_supported": grants }))));
+        assert!(has_device_codes(&server(json!({
+            "grant_types_supported": grants, "device_authorization_endpoint": "https://hs/device",
+        }))));
+    }
 
     #[test]
     fn keys_survive_being_written_down() {
