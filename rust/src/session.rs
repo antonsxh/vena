@@ -61,6 +61,10 @@ use crate::{
 const FIRST_SYNC: Duration = Duration::from_secs(300);
 const IN_BROWSER: Duration = Duration::from_secs(900);
 const LONG_POLL: Duration = Duration::from_secs(30);
+/// How many connections each database may have. The SDK looks up the key of every message of a page
+/// at once, and with its default of four for each processor every lookup opened a new connection,
+/// which costs far more than waiting for one that is open.
+const CONNECTIONS: usize = 4;
 
 /// What is kept between runs, in `session.json`, readable by the user only.
 #[derive(Serialize, Deserialize, Clone)]
@@ -223,7 +227,7 @@ async fn build(
     // A key and not a passphrase: stretching one took over a second in every process.
     let key = from_hex(store_key)
         .ok_or_else(|| OpError::new("internal", "the database key in session.json is damaged"))?;
-    let store = SqliteStoreConfig::new(store).key(Some(&key));
+    let store = SqliteStoreConfig::new(store).key(Some(&key)).pool_max_size(CONNECTIONS);
     let builder = Client::builder();
     // A URL is taken as it is; a bare server name goes through .well-known discovery.
     let builder = if homeserver.contains("://") {
