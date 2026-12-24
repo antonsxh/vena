@@ -45,15 +45,18 @@ let
       cacert
     ];
     buildPhase = ''
-      export HOME=$TMPDIR BLOOD_PKG_CACHE=$out
-      mkdir $out
+      export HOME=$TMPDIR BLOOD_PKG_CACHE=$TMPDIR/packages
+      mkdir $BLOOD_PKG_CACHE $out
       blood pkg fetch
+      # Git's copies are never twice the same, and not needed again.
+      rm -rf $BLOOD_PKG_CACHE/git $BLOOD_PKG_CACHE/ffi-symbols
+      cp -r $BLOOD_PKG_CACHE/. $out
     '';
     dontInstall = true;
     dontFixup = true;
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-g9gLWMmvw1rJ7oBt8sxxL86Qmz1U6+Ons6l/l0Ju2tU=";
+    outputHash = "sha256-o9IChJ0wrcul14uaM4fMP2TJ88WTVBn8oY8ySwE4nCQ=";
   };
 in
 stdenv.mkDerivation {

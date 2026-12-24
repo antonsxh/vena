@@ -89,7 +89,7 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: nix build --print-build-logs
-      - run: result/bin/vena --version
+      - run: python3 tests/smoke.py result/bin/vena
 
   e2e:
     name: End-to-end tests (${{ matrix.platform }})
@@ -131,4 +131,4 @@ jobs:
           curl -fsSL --retry 3 -o mas.tar.gz "https://github.com/element-hq/matrix-authentication-service/releases/download/$MAS_VERSION/mas-cli-x86_64-linux.tar.gz"
           echo "$MAS_SHA256  mas.tar.gz" | sha256sum -c -
           tar -xzf mas.tar.gz -C mas
-          PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | tail -1) MAS=$PWD/mas tests/oauth.sh
+          PG_BIN=$(printf "%s\n" /usr/lib/postgresql/*/bin | tail -1) MAS=$PWD/mas tests/oauth.sh

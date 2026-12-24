@@ -3,10 +3,15 @@
   lib,
   stdenv,
   fetchurl,
+  fetchFromGitHub,
   autoPatchelfHook,
+  makeWrapper,
+  clang,
 }:
 
 let
+  version = "0.0.22";
+
   release =
     {
       x86_64-linux = {
@@ -19,30 +24,66 @@ let
       };
     }
     .${stdenv.hostPlatform.system};
-in
-stdenv.mkDerivation (finalAttrs: {
-  pname = "blood";
-  version = "0.0.22";
 
-  src = fetchurl {
-    url = "https://github.com/anomalyco/blood/releases/download/v${finalAttrs.version}/blood-${finalAttrs.version}-${release.name}.tar.gz";
-    inherit (release) hash;
+  compiler = stdenv.mkDerivation {
+    pname = "blood-compiler";
+    inherit version;
+
+    src = fetchurl {
+      url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-${release.name}.tar.gz";
+      inherit (release) hash;
+    };
+    sourceRoot = ".";
+
+    nativeBuildInputs = [ autoPatchelfHook ];
+    dontConfigure = true;
+    dontBuild = true;
+    dontStrip = true;
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 -t $out/bin blood blood-dev
+      runHook postInstall
+    '';
   };
-  sourceRoot = ".";
+in
+# The compiler takes only a standard library built by the very same program. Patched to run on
+# NixOS it is another one, so it has to build its own.
+stdenv.mkDerivation {
+  pname = "blood";
+  inherit version;
 
-  nativeBuildInputs = [ autoPatchelfHook ];
+  src = fetchFromGitHub {
+    owner = "anomalyco";
+    repo = "blood";
+    tag = "v${version}";
+    hash = "sha256-cKTClYp7lGg7g7yUDybvZFtJP488VRgGp9hx7z3NXhI=";
+  };
+
+  nativeBuildInputs = [
+    clang
+    makeWrapper
+  ];
   dontConfigure = true;
-  dontBuild = true;
   dontStrip = true;
 
-  # The compiler looks for its standard library beside itself.
+  buildPhase = ''
+    runHook preBuild
+    export HOME=$TMPDIR BLOOD_CC=${lib.getExe clang}
+    mkdir -p $out/lib/blood
+    ${compiler}/bin/blood build --std-store $out/lib/blood/std-store
+    runHook postBuild
+  '';
+
   installPhase = ''
     runHook preInstall
-    mkdir -p $out/lib/blood $out/bin
-    cp -r . $out/lib/blood
-    ln -s $out/lib/blood/blood $out/bin/blood
+    makeWrapper ${compiler}/bin/blood $out/bin/blood \
+      --set-default BLOOD_STD_STORE $out/lib/blood/std-store
     runHook postInstall
   '';
+
+  # It is checked by its hash as well.
+  dontFixup = true;
 
   meta = {
     description = "Compiler of the Blood language";
@@ -55,4 +96,4 @@ stdenv.mkDerivation (finalAttrs: {
     ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
   };
-})
+}

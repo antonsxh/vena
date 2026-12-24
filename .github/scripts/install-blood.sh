@@ -27,7 +27,7 @@ if [ ! -e "$folder/LICENSE" ]; then
     (cd "$download" && echo "$sha256  $archive" | $check -c -)
     mkdir -p "$folder"
     case $archive in
-        *.zip) unzip -q "$download/$archive" -d "$folder" ;;
+        *.zip) 7z x -bso0 -o"$(cygpath -w "$folder")" "$download/$archive" ;;
         *) tar -xzf "$download/$archive" -C "$folder" ;;
     esac
 fi
