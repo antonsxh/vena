@@ -5,12 +5,13 @@
 //! folder files may be read from or written to.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
+use futures_util::{StreamExt, future::join_all, stream};
 use matrix_sdk::{
     AuthApi, Room, RoomMemberships, RoomState,
     attachment::{
@@ -26,7 +27,7 @@ use matrix_sdk::{
     },
     ruma::{
         EventId, OwnedDeviceId, OwnedEventId, OwnedServerName, OwnedTransactionId, OwnedUserId,
-        RoomAliasId, RoomId, RoomOrAliasId, UInt,
+        RoomAliasId, RoomId, RoomOrAliasId, UInt, UserId,
         api::client::{room::create_room, space::get_hierarchy, uiaa},
         assign,
         events::{
@@ -62,6 +63,8 @@ use crate::{
 };
 
 const MAX_LIMIT: u64 = 200;
+/// How many questions of one operation go to the server side by side.
+const AT_ONCE: usize = 8;
 const MAX_FILE: u64 = 200 * 1024 * 1024;
 
 /// Whether losing the answer leaves nothing to worry about: reads, and sends, whose transaction id
@@ -820,12 +823,19 @@ async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
     let ids = room.load_pinned_events().await?.unwrap_or_default();
     let mut left_out = 0;
     let mut messages = Vec::new();
-    for id in ids.iter().rev().take(args.limit(20) as usize) {
-        // A pin can outlive its message.
-        if let Ok(event) = fetch(&room, id, &Value::Null).await {
-            let event = trust::sift(args.policy, vec![event], &mut left_out);
-            messages.extend(timeline::fold(&event, &s.me));
-        }
+    let wanted: Vec<OwnedEventId> =
+        ids.iter().rev().take(args.limit(20) as usize).cloned().collect();
+    let found = stream::iter(wanted)
+        .map(|id| {
+            let room = &room;
+            async move { fetch(room, &id, &Value::Null).await }
+        })
+        .buffered(AT_ONCE);
+    let found: Vec<Result<Value, OpError>> = found.collect().await;
+    // A pin can outlive its message.
+    for event in found.into_iter().flatten() {
+        let event = trust::sift(args.policy, vec![event], &mut left_out);
+        messages.extend(timeline::fold(&event, &s.me));
     }
     let out = json!({ "room_id": room.room_id(), "messages": messages, "total": ids.len() });
     Ok(with_left_out(args.policy, out, left_out))
@@ -910,15 +920,17 @@ async fn results(room: &Room, start: &Value, me: &str, policy: &Value) -> OpResu
 
 /// Adds the counts to the polls among `messages`.
 async fn count_polls(room: &Room, messages: &mut [Value], me: &str, policy: &Value) {
-    for message in messages.iter_mut().filter(|m| m["type"] == "poll").rev().take(10) {
+    let polls = messages.iter_mut().filter(|m| m["type"] == "poll").rev().take(10);
+    let counting = polls.map(|message| async move {
         let id = message["event_id"].as_str().and_then(|id| OwnedEventId::try_from(id).ok());
-        let Some(id) = id else { continue };
+        let Some(id) = id else { return };
         if let Ok(start) = fetch(room, &id, policy).await
             && let Ok(poll) = results(room, &start, me, policy).await
         {
             message["poll"] = poll;
         }
-    }
+    });
+    join_all(counting).await;
 }
 
 async fn vote(s: &Session, args: &Args<'_>) -> OpResult {
@@ -1153,30 +1165,33 @@ async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
     let backups = room.client().encryption().backups();
     // Without the recovery key there is nothing to ask for.
     let enabled = backups.are_enabled().await;
-    let mut fetched: HashMap<String, bool> = HashMap::new();
-    let mut out = Vec::new();
-    for event in events {
-        let mut event = event.clone();
-        let Some(value) = raw(&event) else { continue };
-        let locked = value["type"] == "m.room.encrypted";
-        if let Some(key) = value["content"]["session_id"].as_str().filter(|_| enabled && locked) {
-            let found = match fetched.get(key) {
-                Some(found) => *found,
-                None => {
-                    let found =
-                        backups.download_room_key(room.room_id(), key).await.unwrap_or(false);
-                    fetched.insert(key.to_owned(), found);
-                    found
-                }
-            };
-            if found
+    let locked = |event: &TimelineEvent| {
+        let value = raw(event).filter(|v| enabled && v["type"] == "m.room.encrypted")?;
+        value["content"]["session_id"].as_str().map(ToOwned::to_owned)
+    };
+    let events: Vec<TimelineEvent> = events.iter().filter(|e| raw(e).is_some()).cloned().collect();
+    let sessions: HashSet<String> = events.iter().filter_map(locked).collect();
+    let fetched: HashSet<String> = stream::iter(sessions)
+        .map(|key| async {
+            let found = backups.download_room_key(room.room_id(), &key).await.unwrap_or(false);
+            found.then_some(key)
+        })
+        .buffer_unordered(AT_ONCE)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    let out: Vec<TimelineEvent> = stream::iter(events)
+        .map(|event| async {
+            if locked(&event).is_some_and(|key| fetched.contains(&key))
                 && let Ok(open) = room.decrypt_event(event.raw().cast_ref_unchecked(), None).await
             {
-                event = open;
+                return open;
             }
-        }
-        out.push(event);
-    }
+            event
+        })
+        .buffered(AT_ONCE)
+        .collect()
+        .await;
     trust::mark(room, &out).await
 }
 
@@ -1260,42 +1275,52 @@ async fn event(s: &Session, args: &Args<'_>) -> OpResult {
     Ok(json!({ "room_id": room.room_id(), "message": message, "raw": trust::unmarked(raw) }))
 }
 
-async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
+/// What `inbox` says about one room.
+async fn unread_in(s: &Session, room: &Room, me: &UserId, args: &Args<'_>) -> OpResult {
     let per_room = args.limit(20);
-    let me = user(&s.me)?;
-    let mut out = Vec::new();
-    for room in s.client.joined_rooms() {
-        let (unread, mentions) = unread(&room);
-        let wanted = if args.flag("mentions") { mentions } else { unread };
-        if !room_allowed(args.policy, room.room_id().as_str())
-            || (wanted == 0 && !room.is_marked_unread())
-        {
-            continue;
-        }
-        let mut read = Vec::new();
-        for kind in [ReceiptType::Read, ReceiptType::ReadPrivate] {
-            let receipt = room.load_user_receipt(kind, &ReceiptThread::Unthreaded, &me).await?;
-            read.extend(receipt.map(|(id, _)| id.to_string()));
-        }
-        let mut left_out = 0;
-        let (mut messages, _) =
-            history(&room, &s.me, per_room, None, args.policy, &mut left_out).await?;
-        let last_read = messages.iter().rposition(|m| {
-            m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
-        });
-        let complete = last_read.is_some();
-        if let Some(at) = last_read {
-            messages.drain(..=at);
-        }
-        let extra = messages.len().saturating_sub(per_room as usize);
-        messages.drain(..extra);
-        let entry = json!({
-            "room_id": room.room_id(), "name": room_name(&room).await,
-            "unread": unread, "mentions": mentions,
-            "messages": messages, "more": extra > 0 || !complete,
-        });
-        out.push(with_left_out(args.policy, entry, left_out));
+    let (unread, mentions) = unread(room);
+    let mut read = Vec::new();
+    for kind in [ReceiptType::Read, ReceiptType::ReadPrivate] {
+        let receipt = room.load_user_receipt(kind, &ReceiptThread::Unthreaded, me).await?;
+        read.extend(receipt.map(|(id, _)| id.to_string()));
     }
+    let mut left_out = 0;
+    let (mut messages, _) =
+        history(room, &s.me, per_room, None, args.policy, &mut left_out).await?;
+    let last_read = messages.iter().rposition(|m| {
+        m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
+    });
+    let complete = last_read.is_some();
+    if let Some(at) = last_read {
+        messages.drain(..=at);
+    }
+    let extra = messages.len().saturating_sub(per_room as usize);
+    messages.drain(..extra);
+    let entry = json!({
+        "room_id": room.room_id(), "name": room_name(room).await,
+        "unread": unread, "mentions": mentions,
+        "messages": messages, "more": extra > 0 || !complete,
+    });
+    Ok(with_left_out(args.policy, entry, left_out))
+}
+
+async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
+    let me = user(&s.me)?;
+    let rooms = s.client.joined_rooms().into_iter().filter(|room| {
+        let (unread, mentions) = unread(room);
+        let wanted = if args.flag("mentions") { mentions } else { unread };
+        room_allowed(args.policy, room.room_id().as_str())
+            && (wanted > 0 || room.is_marked_unread())
+    });
+    let entries: Vec<OpResult> = stream::iter(rooms.collect::<Vec<Room>>())
+        .map(|room| {
+            let me = &me;
+            async move { unread_in(s, &room, me, args).await }
+        })
+        .buffered(AT_ONCE)
+        .collect()
+        .await;
+    let out = entries.into_iter().collect::<Result<Vec<Value>, OpError>>()?;
     let invites: Vec<Value> = {
         let mut all = Vec::new();
         for room in s.client.invited_rooms() {
