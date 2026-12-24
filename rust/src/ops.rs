@@ -16,22 +16,25 @@ use matrix_sdk::{
     attachment::{
         AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
     },
-    deserialized_responses::TimelineEvent,
+    deserialized_responses::{RawSyncOrStrippedState, TimelineEvent},
     encryption::recovery::RecoveryState,
     media::{MediaFormat, MediaRequestParameters},
     room::{
-        IncludeRelations, MessagesOptions, Receipts, RelationsOptions,
+        IncludeRelations, ListThreadsOptions, MessagesOptions, Receipts, RelationsOptions,
         edit::EditedContent,
         reply::{EnforceThread, Reply},
     },
     ruma::{
         EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, UInt,
-        api::client::room::create_room,
+        api::client::{room::create_room, space::get_hierarchy},
         assign,
+        room::RoomType,
+        serde::Raw,
         events::{
             InitialStateEvent, Mentions,
             reaction::ReactionEventContent,
             receipt::{ReceiptThread, ReceiptType},
+            space::child::SpaceChildEventContent,
             relation::{Annotation, RelationType},
             room::{
                 encryption::RoomEncryptionEventContent,
@@ -62,13 +65,14 @@ pub fn repeatable(op: &str) -> bool {
     matches!(
         op,
         "status" | "rooms" | "room" | "members" | "messages" | "event" | "inbox" | "wait" | "send"
-            | "edit" | "react" | "redact" | "send_file" | "read" | "typing"
+            | "edit" | "react" | "redact" | "send_file" | "read" | "typing" | "devices" | "threads"
+            | "pins" | "pin" | "unpin" | "profile" | "space" | "preview"
     )
 }
 
 /// Operations that send an event, and so carry a transaction id the homeserver deduplicates by.
 pub fn is_send(op: &str) -> bool {
-    matches!(op, "send" | "edit" | "react" | "redact" | "send_file")
+    matches!(op, "send" | "edit" | "react" | "unreact" | "redact" | "send_file")
 }
 
 pub struct Args<'a> {
@@ -265,6 +269,68 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
             room.invite_user_by_id(&target).await?;
             Ok(json!({ "room_id": room.room_id(), "invited": target }))
         }
+        "ban" => {
+            let (room, target) = (args.room(s)?, user(args.need("user")?)?);
+            room.ban_user(&target, args.str("reason")).await?;
+            Ok(json!({ "room_id": room.room_id(), "banned": target }))
+        }
+        "unban" => {
+            let (room, target) = (args.room(s)?, user(args.need("user")?)?);
+            room.unban_user(&target, args.str("reason")).await?;
+            Ok(json!({ "room_id": room.room_id(), "unbanned": target }))
+        }
+        "unreact" => unreact(s, &args).await,
+        "pins" => pins(s, &args).await,
+        "pin" | "unpin" => {
+            let (room, target) = (args.room(s)?, args.need_event("event")?);
+            let changed = if op == "pin" {
+                room.pin_event(&target).await?
+            } else {
+                room.unpin_event(&target).await?
+            };
+            Ok(json!({ "room_id": room.room_id(), "event_id": target, "pinned": op == "pin", "changed": changed }))
+        }
+        "threads" => threads(s, &args).await,
+        "devices" => devices(s, &args).await,
+        "profile" => profile(s, &args).await,
+        "set_profile" => {
+            let name = args.need("name")?;
+            s.client.account().set_display_name(Some(name)).await?;
+            Ok(json!({ "user_id": s.me, "name": name }))
+        }
+        "set_avatar" => {
+            let path = args.path(args.need("path")?, true)?;
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            if mime.type_() != "image" {
+                return Err(OpError::invalid(format!("{} is not an image", path.display())));
+            }
+            let data = tokio::fs::read(&path).await?;
+            let url = s.client.account().upload_avatar(&mime, data).await?;
+            Ok(json!({ "user_id": s.me, "avatar_url": url }))
+        }
+        "space" => space(s, &args).await,
+        "space_add" => {
+            let (parent, child) = (args.find_room(s, args.need("space")?)?, args.room(s)?);
+            if !parent.is_space() {
+                return Err(OpError::invalid(format!("`{}` is not a space", args.need("space")?)));
+            }
+            let content = SpaceChildEventContent::new(child.route().await?);
+            parent.send_state_event_for_key(child.room_id(), content).await?;
+            Ok(json!({ "space_id": parent.room_id(), "room_id": child.room_id(), "added": true }))
+        }
+        "space_remove" => {
+            let (parent, child) = (args.find_room(s, args.need("space")?)?, args.room(s)?);
+            // A child without servers to reach it through is no child.
+            parent.send_state_event_raw("m.space.child", child.room_id().as_str(), json!({})).await?;
+            Ok(json!({ "space_id": parent.room_id(), "room_id": child.room_id(), "added": false }))
+        }
+        "preview" => preview(s, &args).await,
+        "verify_start" => {
+            let target = user(args.str("user").unwrap_or(&s.me))?;
+            s.flows.start(&s.client, &target, args.str("device")).await
+        }
+        "verify_answer" => s.flows.answer(args.need("flow")?, args.need("answer")?).await,
+        "verify_list" => Ok(s.flows.list()),
         "kick" => {
             let (room, target) = (args.room(s)?, user(args.need("user")?)?);
             room.kick_user(&target, args.str("reason")).await?;
@@ -382,6 +448,7 @@ async fn summary(s: &Session, room: &Room) -> Value {
 async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
     let filter = args.str("filter").map(str::to_lowercase);
     let mut found = Vec::new();
+    let parents = parents(s).await;
     for room in s.client.rooms() {
         let wanted = match room.state() {
             RoomState::Invited => true,
@@ -391,7 +458,8 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
         if !wanted || !room_allowed(args.policy, room.room_id().as_str()) {
             continue;
         }
-        let summary = summary(s, &room).await;
+        let mut summary = summary(s, &room).await;
+        summary["spaces"] = json!(parents.get(room.room_id().as_str()).cloned().unwrap_or_default());
         let unread = summary["unread"] != json!(0) || room.state() == RoomState::Invited;
         let named = |key: &str, text: &str| {
             summary[key].as_str().is_some_and(|value| value.to_lowercase().contains(text))
@@ -411,6 +479,177 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
     let total = found.len();
     found.truncate(args.limit(100) as usize);
     Ok(json!({ "rooms": found, "total": total }))
+}
+
+/// The joined spaces each room is listed in, by room ID.
+async fn parents(s: &Session) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for space in s.client.joined_space_rooms() {
+        let children = space.get_state_events_static::<SpaceChildEventContent>().await;
+        for child in children.unwrap_or_default() {
+            let RawSyncOrStrippedState::Sync(raw) = child else { continue };
+            let Ok(event) = raw.deserialize_as_unchecked::<Value>() else { continue };
+            let listed = event["content"]["via"].as_array().is_some_and(|via| !via.is_empty());
+            if let Some(id) = event["state_key"].as_str().filter(|_| listed) {
+                out.entry(id.to_owned()).or_default().push(space.room_id().to_string());
+            }
+        }
+    }
+    out
+}
+
+async fn space(s: &Session, args: &Args<'_>) -> OpResult {
+    let space = args.room(s)?;
+    if !space.is_space() {
+        return Err(OpError::invalid("this room is not a space"));
+    }
+    let mut request = get_hierarchy::v1::Request::new(space.room_id().to_owned());
+    request.max_depth = Some(UInt::from(1u8));
+    request.limit = UInt::try_from(args.limit(100)).ok();
+    let answer = s.client.send(request).await?;
+    let mut rooms = Vec::new();
+    for child in &answer.rooms {
+        let room = &child.summary;
+        if room.room_id == space.room_id() || !room_allowed(args.policy, room.room_id.as_str()) {
+            continue;
+        }
+        let known = s.client.get_room(&room.room_id);
+        rooms.push(json!({
+            "room_id": room.room_id, "name": room.name, "topic": room.topic,
+            "alias": room.canonical_alias, "members": room.num_joined_members,
+            "joined": known.is_some_and(|r| r.state() == RoomState::Joined),
+        }));
+    }
+    Ok(json!({ "space_id": space.room_id(), "name": room_name(&space).await, "rooms": rooms }))
+}
+
+async fn threads(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let options = ListThreadsOptions {
+        from: args.str("before").map(ToOwned::to_owned),
+        limit: UInt::try_from(args.limit(20)).ok(),
+        ..ListThreadsOptions::default()
+    };
+    let page = room.list_threads(options).await?;
+    let roots = readable(&room, &page.chunk).await;
+    // One at a time, because folding would drop the order of the last answers.
+    let roots: Vec<Value> =
+        roots.iter().filter_map(|r| timeline::fold(std::slice::from_ref(r), &s.me).pop()).collect();
+    Ok(json!({ "room_id": room.room_id(), "threads": roots, "before": page.prev_batch_token }))
+}
+
+async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let ids = room.load_pinned_events().await?.unwrap_or_default();
+    let mut messages = Vec::new();
+    for id in ids.iter().rev().take(args.limit(20) as usize) {
+        // A pin can outlive its message.
+        if let Ok(event) = fetch(&room, id).await {
+            messages.extend(timeline::fold(&[event], &s.me));
+        }
+    }
+    Ok(json!({ "room_id": room.room_id(), "messages": messages, "total": ids.len() }))
+}
+
+async fn unreact(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let target = args.need_event("event")?;
+    let options = RelationsOptions {
+        limit: Some(UInt::from(100u8)),
+        include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+        ..RelationsOptions::default()
+    };
+    let page = room.relations(target.clone(), options).await?;
+    let mut removed = Vec::new();
+    for event in page.chunk.iter().filter_map(raw) {
+        let Some(Item::Reaction { sender, key, event_id, .. }) = timeline::classify(&event, &s.me) else {
+            continue;
+        };
+        if sender != s.me || args.str("key").is_some_and(|wanted| wanted != key) {
+            continue;
+        }
+        let txn = OwnedTransactionId::from(format!("{}.{}", args.need("txn_id")?, removed.len()));
+        if let Ok(id) = OwnedEventId::try_from(event_id) {
+            room.redact(&id, None, Some(txn)).await?;
+            removed.push(key);
+        }
+    }
+    if removed.is_empty() {
+        return Err(OpError::new("not_found", "you have no such reaction on this message"));
+    }
+    Ok(json!({ "room_id": room.room_id(), "event_id": target, "removed": removed }))
+}
+
+async fn devices(s: &Session, args: &Args<'_>) -> OpResult {
+    let target = user(args.str("user").unwrap_or(&s.me))?;
+    let own = target.as_str() == s.me;
+    let encryption = s.client.encryption();
+    let verified = encryption.request_user_identity(&target).await?.is_some_and(|i| i.is_verified());
+    let keys = encryption.get_user_devices(&target).await?;
+    let mut out = Vec::new();
+    if own {
+        // The server also knows devices without encryption, and when each was last used.
+        for device in s.client.devices().await?.devices {
+            let key = keys.get(&device.device_id);
+            out.push(json!({
+                "device_id": device.device_id, "name": device.display_name,
+                "last_seen": device.last_seen_ts, "last_ip": device.last_seen_ip,
+                "encryption": key.is_some(),
+                "verified": key.is_some_and(|k| k.is_cross_signed_by_owner()),
+                "current": s.client.device_id() == Some(&device.device_id),
+            }));
+        }
+    } else {
+        for key in keys.devices() {
+            out.push(json!({
+                "device_id": key.device_id(), "name": key.display_name(), "encryption": true,
+                "verified": key.is_cross_signed_by_owner(),
+            }));
+        }
+    }
+    Ok(json!({ "user_id": target, "user_verified": verified, "devices": out }))
+}
+
+async fn profile(s: &Session, args: &Args<'_>) -> OpResult {
+    let target = user(args.str("user").unwrap_or(&s.me))?;
+    let profile = s.client.account().fetch_user_profile_of(&target).await?;
+    let field = |name: &str| profile.get(name).cloned();
+    Ok(json!({ "user_id": target, "name": field("displayname"), "avatar_url": field("avatar_url") }))
+}
+
+/// An image as rows of RGB pixels, small enough to draw in a terminal.
+async fn preview(s: &Session, args: &Args<'_>) -> OpResult {
+    let room = args.room(s)?;
+    let event = fetch(&room, &args.need_event("event")?).await?;
+    let not_image = || OpError::invalid("this message has no image");
+    let source = match attachment(event)? {
+        MessageType::Image(image) => {
+            let thumbnail = image.info.and_then(|info| info.thumbnail_source);
+            thumbnail.unwrap_or(image.source)
+        }
+        _ => return Err(not_image()),
+    };
+    let request = MediaRequestParameters { source, format: MediaFormat::File };
+    let data = s.client.media().get_media_content(&request, true).await?;
+    let side = |key: &str| args.args[key].as_u64().unwrap_or(60).clamp(2, 400) as u32;
+    let (width, height) = (side("width"), side("height"));
+    // Decoding is work for a thread that may take its time.
+    let picture = tokio::task::spawn_blocking(move || shrink(&data, width, height)).await;
+    let picture = picture.map_err(|_| OpError::new("internal", "the image decoder panicked"))??;
+    let pixels: String = picture.as_raw().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(json!({ "width": picture.width(), "height": picture.height(), "pixels": pixels }))
+}
+
+fn shrink(data: &[u8], width: u32, height: u32) -> Result<image::RgbImage, OpError> {
+    let broken = |e: image::ImageError| OpError::invalid(format!("the image cannot be shown: {e}"));
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    // A small file can claim to be a huge picture.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_000);
+    limits.max_image_height = Some(16_000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode().map_err(broken)?.thumbnail(width, height).to_rgb8())
 }
 
 async fn room(s: &Session, args: &Args<'_>) -> OpResult {
@@ -776,17 +1015,21 @@ fn safe_name(name: &str) -> String {
     if clean.is_empty() { "file".into() } else { clean.into() }
 }
 
+fn attachment(mut event: Value) -> Result<MessageType, OpError> {
+    serde_json::from_value::<RoomMessageEventContent>(event["content"].take())
+        .map(|message| message.msgtype)
+        .map_err(|_| OpError::invalid("this event has no file attached"))
+}
+
 async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
-    let mut event = fetch(&room, &args.need_event("event")?).await?;
-    let nothing = || OpError::invalid("this event has no file attached");
-    let message: RoomMessageEventContent = serde_json::from_value(event["content"].take()).map_err(|_| nothing())?;
-    let (name, source) = match message.msgtype {
+    let event = fetch(&room, &args.need_event("event")?).await?;
+    let (name, source) = match attachment(event)? {
         MessageType::Image(m) => (m.filename().to_owned(), m.source),
         MessageType::File(m) => (m.filename().to_owned(), m.source),
         MessageType::Audio(m) => (m.filename().to_owned(), m.source),
         MessageType::Video(m) => (m.filename().to_owned(), m.source),
-        _ => return Err(nothing()),
+        _ => return Err(OpError::invalid("this event has no file attached")),
     };
     let path = match args.str("path") {
         Some(path) if Path::new(path).is_dir() => Path::new(path).join(safe_name(&name)),
@@ -864,7 +1107,8 @@ async fn create(s: &Session, args: &Args<'_>) -> OpResult {
     }
     let public = args.flag("public");
     // Anyone can join a public room, so encrypting it would only cost its history.
-    let encrypted = !public && !args.flag("unencrypted");
+    let is_space = args.flag("space");
+    let encrypted = !public && !is_space && !args.flag("unencrypted");
     let mut request = assign!(create_room::v3::Request::new(), {
         name: args.str("name").map(ToOwned::to_owned),
         topic: args.str("topic").map(ToOwned::to_owned),
@@ -875,13 +1119,17 @@ async fn create(s: &Session, args: &Args<'_>) -> OpResult {
             _ => create_room::v3::RoomPreset::PrivateChat,
         }),
     });
+    if is_space {
+        let content = assign!(create_room::v3::CreationContent::new(), { room_type: Some(RoomType::Space) });
+        request.creation_content = Raw::new(&content).ok();
+    }
     if encrypted {
         let content = RoomEncryptionEventContent::with_recommended_defaults();
         request.initial_state = vec![InitialStateEvent::with_empty_state_key(content).to_raw_any()];
     }
     let room = s.client.create_room(request).await?;
     // The state of the new room arrives with the next sync; answer with what is known already.
-    Ok(json!({ "room_id": room.room_id(), "encrypted": encrypted, "direct": direct, "existing": false }))
+    Ok(json!({ "room_id": room.room_id(), "encrypted": encrypted, "direct": direct, "space": is_space, "existing": false }))
 }
 
 async fn join(s: &Session, args: &Args<'_>) -> OpResult {
@@ -952,6 +1200,21 @@ mod tests {
         assert_eq!(path(root.join("link"), true).unwrap_err().code, "denied");
         assert_eq!(path(base.join("new.txt"), false).unwrap_err().code, "denied");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn pictures_shrink_and_bombs_are_refused() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let picture = image::RgbImage::from_pixel(200, 100, image::Rgb([255, 0, 0]));
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let small = shrink(png.get_ref(), 20, 20).unwrap();
+        assert_eq!((small.width(), small.height()), (20, 10));
+        assert_eq!(small.get_pixel(3, 3).0, [255, 0, 0]);
+        // The header alone claims 100000 by 100000 pixels.
+        let mut bomb = png.into_inner();
+        bomb[16..24].copy_from_slice(&[0, 1, 0x86, 0xa0, 0, 1, 0x86, 0xa0]);
+        assert!(shrink(&bomb, 20, 20).is_err());
+        assert!(shrink(b"no image", 20, 20).is_err());
     }
 
     #[test]

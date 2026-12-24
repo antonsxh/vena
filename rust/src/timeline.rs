@@ -121,6 +121,9 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         }
         out.insert("media".into(), Value::Object(media));
     }
+    if let Some(count) = event.pointer("/unsigned/m.relations/m.thread/count") {
+        out.insert("thread_count".into(), count.clone());
+    }
     // Servers bundle the newest edit into the event it replaces.
     let bundled = event.pointer("/unsigned/m.relations/m.replace");
     if let Some(edit) = bundled.filter(|e| text(e, "/sender") == Some(sender))
@@ -303,6 +306,13 @@ mod tests {
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$2"}});
         let got = &fold(&[threaded], ME)[0];
         assert_eq!((&got["thread"], got.get("reply_to")), (&json!("$1"), None));
+    }
+
+    #[test]
+    fn a_thread_root_counts_its_answers() {
+        let mut root = message("$1", "@a:hs", "root");
+        root["unsigned"] = json!({"m.relations": {"m.thread": {"count": 3}}});
+        assert_eq!(fold(&[root], ME)[0]["thread_count"], 3);
     }
 
     #[test]

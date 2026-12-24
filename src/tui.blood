@@ -11,7 +11,36 @@ pub enum Msg {
     /// JSON from the bridge: a live event or the outcome of a request.
     Bridge { json: str }
     Open { at: u64 }
+    Pick { event: str }
 }
+
+/// What the message pane shows.
+@derive(Eq)
+pub enum Pane {
+    Room
+    /// One thread, by the event ID of its first message.
+    Thread { root: str }
+    /// The threads of the room, by their first messages.
+    Threads
+    Pins
+}
+
+/// What Enter does with the text in the input.
+@derive(Eq)
+pub enum Draft {
+    Message
+    Reply { event: str }
+    Edit { event: str }
+    React { event: str }
+}
+
+/// A small picture, three bytes a pixel. Empty when it could not be loaded.
+pub struct Picture { pub width: u64, pub height: u64, pub pixels: Vec<u8> }
+
+/// A verification that is under way.
+pub struct Verifying { pub flow: str, pub state: str, pub who: str, pub emoji: str }
+
+pub struct Space { pub id: str, pub name: str }
 
 pub struct RoomRow {
     pub id: str
@@ -19,6 +48,7 @@ pub struct RoomRow {
     pub unread: u64
     pub mentions: u64
     pub invited: bool
+    pub spaces: Vec<str> = []
 }
 
 /// An operation to submit. `tag` is JSON and comes back with the outcome.
@@ -26,11 +56,31 @@ pub struct Request { pub tag: str, pub op: str, pub args: str }
 
 pub struct Chat {
     pub me: str = ""
+    /// The rooms on the left: `all` within the chosen space.
     pub rooms: Vec<RoomRow> = []
+    pub all: Vec<RoomRow> = []
+    pub spaces: Vec<Space> = []
+    /// The space whose rooms are shown. Empty shows all.
+    pub space: str = ""
     pub selected: u64 = 0
     /// The room whose messages are shown.
     pub open: str = ""
     pub title: str = ""
+    pub pane: Pane = .Room
+    pub draft: Draft = .Message
+    /// The picked message, whose keys then act on it. Empty while typing.
+    pub pick: str = ""
+    /// A deletion waiting for its second keypress.
+    pub sure: bool = false
+    /// Lines shown instead of messages until Esc: help, devices, a profile.
+    pub panel: Vec<str> = []
+    pub verifying: Option<Verifying> = .None
+    pub pictures: Map<str, Picture>
+    pub images: bool = true
+    pub notify: bool = true
+    pub focused: bool = true
+    /// Title and text to notify the person with.
+    pub notices: Vec<(str, str)> = []
     /// Messages as JSON, oldest first.
     pub messages: Vec<str> = []
     pub before: str = ""
@@ -48,10 +98,21 @@ pub struct Chat {
 }
 
 pub fn Chat.new(now: Now) -> Chat {
-    let c = Chat { input: tui.TextInputState.single_line(), now }
+    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), now }
     c.ask("status", "", "{}")
+    c.ask("verify_list", "", "{}")
     c.list_rooms()
     c
+}
+
+/// Names the pane a request is for. An answer that comes back to another one is dropped.
+priv fn Chat.place(c: Chat) -> str {
+    match c.pane {
+        .Room => c.open.clone(),
+        .Thread { root } => "${c.open} $root",
+        .Threads => "${c.open} threads",
+        .Pins => "${c.open} pins",
+    }
 }
 
 /// `room` is where the request belongs, so that a late answer cannot land in another room.
@@ -89,35 +150,51 @@ pub fn Chat.open_room(mut c: Chat, at: u64) {
         c.ask("join", id, room_args(id))
         return
     }
-    if id != c.open {
-        c.messages = []
-        c.before = ""
-        c.scroll = 0
-        c.loading_older = false
-    }
     c.title = c.rooms[at].name.clone()
-    c.open = id.clone()
+    c.open = id
+    c.show(.Room)
+}
+
+pub fn Chat.show(mut c: Chat, move pane: Pane) {
+    c.pane = move pane
+    c.draft = .Message
+    c.pick = ""
+    c.panel = []
+    c.messages = []
+    c.before = ""
+    c.scroll = 0
+    c.loading_older = false
     c.say("Loading")
-    c.ask("messages", id, room_args(id, ",\"limit\":$HISTORY"))
+    c.reload()
+}
+
+/// The operation that fills the pane, and its arguments.
+priv fn Chat.source(c: Chat, before: str) -> (str, str) {
+    let more = if before.is_empty() { "" } else { ",\"before\":${quote(before)}" }
+    match c.pane {
+        .Room => ("messages", room_args(c.open, ",\"limit\":$HISTORY$more")),
+        .Thread { root } => ("messages", room_args(c.open, ",\"limit\":$HISTORY,\"thread\":${quote(root)}$more")),
+        .Threads => ("threads", room_args(c.open, ",\"limit\":50$more")),
+        .Pins => ("pins", room_args(c.open, ",\"limit\":50")),
+    }
 }
 
 priv fn Chat.load_older(mut c: Chat) {
     if c.before.is_empty() || c.loading_older { return }
     c.loading_older = true
-    c.outbox.push(Request {
-        tag: "{\"op\":\"older\",\"room\":${quote(c.open)}}"
-        op: "messages"
-        args: room_args(c.open, ",\"limit\":$HISTORY,\"before\":${quote(c.before)}")
-    })
+    let (op, args) = c.source(c.before)
+    c.outbox.push(Request { tag: "{\"op\":\"older\",\"room\":${quote(c.place())}}", op, args })
 }
 
 priv fn Chat.reload(mut c: Chat) {
-    if !c.open.is_empty() { c.ask("messages", c.open.clone(), room_args(c.open, ",\"limit\":$HISTORY")) }
+    if c.open.is_empty() { return }
+    let (op, args) = c.source("")
+    c.outbox.push(Request { tag: "{\"op\":\"shown\",\"room\":${quote(c.place())}}", op, args })
 }
 
 /// What the person is looking at counts as read.
 priv fn Chat.mark_read(mut c: Chat) {
-    if c.open.is_empty() || c.scroll > 0 { return }
+    if c.open.is_empty() || c.scroll > 0 || c.pane != .Room { return }
     for r in mut c.rooms {
         if r.id == c.open {
             r.unread = 0
@@ -128,27 +205,50 @@ priv fn Chat.mark_read(mut c: Chat) {
 }
 
 priv fn Chat.set_rooms(mut c: Chat, data: std.json.Cursor) {
-    let keep = if c.selected < c.rooms.len() { c.rooms[c.selected].id.clone() } else { c.open.clone() }
     let rows: Vec<RoomRow> = []
+    let spaces: Vec<Space> = []
     for text in list_at(data, "rooms") {
         let r = cursor(text)
-        if flag_at(r, "space") { continue }
         let id = text_at(r, "room_id")
-        let seen = id == c.open && c.scroll == 0
+        let name = one_line(text_at(r, "name"))
+        if flag_at(r, "space") && text_at(r, "state") == "joined" {
+            spaces.push(Space { id, name })
+            continue
+        }
+        let seen = id == c.open && c.scroll == 0 && c.pane == .Room
         rows.push(RoomRow {
-            name: one_line(text_at(r, "name"))
+            name
             unread: if seen { 0 } else { number_at(r, "unread") }
             mentions: if seen { 0 } else { number_at(r, "mentions") }
             invited: text_at(r, "state") == "invited"
+            spaces: [cursor(s).as_str() ?? "" for s in list_at(r, "spaces")]
             id
         })
     }
-    c.rooms = rows
+    c.all = rows
+    c.spaces = spaces
+    c.filter_rooms()
+    if c.status.starts_with("Syncing") { c.say(if c.rooms.is_empty() { "No rooms yet: /join #room:server" } else { "Up and Down choose a room, Enter opens it" }) }
+}
+
+/// Shows the rooms of the chosen space, keeping the selection where it was.
+priv fn Chat.filter_rooms(mut c: Chat) {
+    let keep = if c.selected < c.rooms.len() { c.rooms[c.selected].id.clone() } else { c.open.clone() }
+    c.rooms = [r.clone() for r in c.all if c.space.is_empty() || r.invited || r.spaces.contains(c.space)]
     c.selected = 0
     for i in 0..c.rooms.len() {
         if c.rooms[i].id == keep { c.selected = i }
     }
-    if c.status.starts_with("Syncing") { c.say(if c.rooms.is_empty() { "No rooms yet: /join #room:server" } else { "Up and Down choose a room, Enter opens it" }) }
+}
+
+/// All rooms, then each space in turn.
+pub fn Chat.next_space(mut c: Chat) {
+    let next: u64 = 0
+    for i in 0..c.spaces.len() {
+        if c.spaces[i].id == c.space { next = i + 1 }
+    }
+    c.space = if next < c.spaces.len() { c.spaces[next].id.clone() } else { "" }
+    c.filter_rooms()
 }
 
 pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
@@ -163,23 +263,46 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     }
     if op == "older" { c.loading_older = false }
     if !reply.ok {
+        if op == "preview" {
+            // Remembered as empty, so that it is not asked for again with every frame.
+            c.pictures.insert(room, Picture { width: 0, height: 0, pixels: [] })
+            return
+        }
         // Reading receipts are a courtesy; failing to send one is not worth a warning.
         if op != "read" { c.warn(reply.message()) }
         return
     }
     let data = cursor(reply.data)
-    if op == "status" {
+    if op == "preview" {
+        c.pictures.insert(room, picture(data))
+    } else if op == "devices" {
+        c.panel = ["Devices of ${text_at(data, "user_id")}", ""]
+        for d in list_at(data, "devices") { c.panel.push(device_line(cursor(d), c.now)) }
+        c.say("Esc closes; /verify compares emoji with your other devices")
+    } else if op == "profile" {
+        c.panel = [one_line(text_at(data, "user_id")), "", "Name    ${one_line(text_at(data, "name"))}", "Avatar  ${one_line(text_at(data, "avatar_url"))}"]
+        c.say("Esc closes")
+    } else if op == "verify_list" {
+        for step in list_at(data, "flows") { c.verification(cursor(step)) }
+    } else if op == "verify_start" {
+        c.say("Accept the request on the other device")
+    } else if op == "verify_answer" {
+        c.say("")
+    } else if op == "download" {
+        c.say("Saved to ${text_at(data, "path")}")
+    } else if op == "status" {
         c.me = text_at(data, "user_id")
         if !flag_at(data, "logged_in") { c.warn("Not logged in. Leave with Ctrl-C and run: vena login @name:server") }
     } else if op == "rooms" {
         c.set_rooms(data)
-    } else if op == "messages" && room == c.open {
-        c.messages = list_at(data, "messages")
+    } else if op == "shown" && room == c.place() {
+        // Threads and pins come latest first, but are read like messages, latest last.
+        c.messages = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else if c.pane == .Pins { upside_down(list_at(data, "messages")) } else { list_at(data, "messages") }
         c.before = text_at(data, "before")
         if !c.failed { c.say("") }
         c.mark_read()
-    } else if op == "older" && room == c.open {
-        let all = list_at(data, "messages")
+    } else if op == "older" && room == c.place() {
+        let all = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else { list_at(data, "messages") }
         for m in c.messages { all.push(m.clone()) }
         c.messages = all
         c.before = text_at(data, "before")
@@ -193,7 +316,10 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
             c.messages = []
         }
         c.list_rooms()
-    } else if op != "read" {
+    } else if op == "react" || op == "edit" || op == "pin" || op == "unpin" || op == "redact" || op == "unreact" {
+        c.say("")
+        if c.pane == .Pins { c.reload() }
+    } else if op != "read" && op != "shown" && op != "older" {
         c.say("Done")
     }
 }
@@ -209,10 +335,21 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
         c.warn("Offline: ${text_at(cursor(raw_at(e, "error")), "message")}")
         return
     }
+    if kind == "verification" {
+        c.verification(e)
+        return
+    }
     if c.failed && c.status.starts_with("Offline") { c.say("") }
     let here = text_at(e, "room_id") == c.open && !c.open.is_empty()
-    if here && kind == "message" {
+    if flag_at(e, "notify") && c.notify && (!here || !c.focused) {
+        let m = cursor(raw_at(e, "message"))
+        c.notices.push((one_line(text_at(e, "room_name")), one_line("${text_at(m, "sender")}: ${body_of(m)}")))
+    }
+    if here && kind == "message" && (c.pane == .Room || c.pane is .Thread { .. }) {
         let m = raw_at(e, "message")
+        if c.pane is .Thread { root } {
+            if text_at(cursor(m), "thread") != root { return }
+        }
         let id = text_at(cursor(m), "event_id")
         for old in c.messages {
             if text_at(cursor(old), "event_id") == id { return }
@@ -226,44 +363,195 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
     c.list_rooms()
 }
 
-/// The newest message that is mine, or that is not.
-priv fn Chat.newest(c: Chat, own: bool) -> str {
-    let i = c.messages.len()
-    while i > 0 {
-        i -= 1
-        let m = cursor(c.messages[i])
-        if flag_at(m, "own") == own { return text_at(m, "event_id") }
-    }
-    ""
+priv fn upside_down(items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    [items[n - 1 - i].clone() for i in 0..n]
 }
 
-const COMMANDS: str = "/join ROOM  /dm @USER  /invite @USER  /leave  /react EMOJI  /edit TEXT  /delete  /file PATH"
+/// The picture in a `preview` answer. Anything that does not add up is an empty one.
+pub fn picture(data: std.json.Cursor) -> Picture {
+    let (width, height, hex) = (number_at(data, "width"), number_at(data, "height"), text_at(data, "pixels"))
+    if width > 1000 || height > 1000 || hex.len() != width * height * 6 { return Picture { width: 0, height: 0, pixels: [] } }
+    let pixels: Vec<u8> = Vec.with_capacity(hex.len() / 2)
+    for i in 0..hex.len() / 2 { pixels.push(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1))) }
+    Picture { width, height, pixels }
+}
+
+priv fn nibble(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 0 } }
+
+priv fn Chat.verification(mut c: Chat, step: std.json.Cursor) {
+    let state = text_at(step, "state")
+    let flow = text_at(step, "flow")
+    if flow.is_empty() { return }
+    if state == "done" || state == "cancelled" {
+        let ours = if c.verifying is .Some(v) { v.flow == flow } else { false }
+        if !ours { return }
+        c.verifying = .None
+        if state == "done" { c.say("Verified") } else { c.warn("Not verified: ${text_at(step, "reason")}") }
+        return
+    }
+    let device = text_at(step, "device_id")
+    let who = one_line("${text_at(step, "user_id")}${if device.is_empty() { "" } else { ", device $device" }}")
+    c.verifying = .Some(Verifying { flow, state, who, emoji: emoji_line(step) })
+}
+
+priv fn Chat.answer_verification(mut c: Chat, yes: bool) {
+    let .Some(v) = c.verifying else { return }
+    let word = if v.state == "requested" { if yes { "accept" } else { "cancel" } } else if v.state == "compare" { if yes { "match" } else { "mismatch" } } else if yes { return } else { "cancel" }
+    c.ask("verify_answer", "", "{\"flow\":${quote(v.flow)},\"answer\":${quote(word)}}")
+}
+
+/// The picked message as JSON, or nothing.
+priv fn Chat.picked(c: Chat) -> Option<str> {
+    for m in c.messages {
+        if text_at(cursor(m), "event_id") == c.pick { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Moves the pick by one message, starting at the newest.
+pub fn Chat.pick_by(mut c: Chat, down: bool) {
+    c.sure = false
+    let n = c.messages.len()
+    if n == 0 { return }
+    let at = n - 1
+    for i in 0..n {
+        if text_at(cursor(c.messages[i]), "event_id") == c.pick {
+            at = if down { std.num.min(i + 1, n - 1) } else if i > 0 { i - 1 } else { 0 }
+        }
+    }
+    c.pick = text_at(cursor(c.messages[at]), "event_id")
+    if at == 0 { c.load_older() }
+    c.say(PICK_KEYS)
+}
+
+const PICK_KEYS: str = "r reply  a react  u unreact  e edit  d delete  s save  t thread  p pin  P unpin  Esc back"
+
+/// A key while a message is picked.
+priv fn Chat.on_pick_key(mut c: Chat, code: u32) {
+    let .Some(text) = c.picked() else {
+        c.pick = ""
+        return
+    }
+    let m = cursor(text)
+    let id = c.pick.clone()
+    let own = flag_at(m, "own")
+    let sure = c.sure
+    c.sure = false
+    let target = room_args(c.open, ",\"event\":${quote(id)}")
+    if code == terminal.KEY_UP || code == 'k' { c.pick_by(false)
+    } else if code == terminal.KEY_DOWN || code == 'j' { c.pick_by(true)
+    } else if code == 'r' { c.compose(.Reply(id), "")
+    } else if code == 'a' { c.compose(.React(id), "")
+    } else if code == 'e' {
+        if own { c.compose(.Edit(id), text_at(m, "body")) } else { c.warn("Only your own messages can be edited") }
+    } else if code == 'd' {
+        if sure {
+            c.ask("redact", c.open.clone(), target)
+            c.pick = ""
+            c.say("Deleting")
+        } else {
+            c.sure = true
+            c.warn("Delete this message for everyone? d again deletes it")
+        }
+    } else if code == 'u' {
+        c.ask("unreact", c.open.clone(), target)
+        c.say("Working")
+    } else if code == 's' {
+        if raw_at(m, "media") == "null" { c.warn("This message has no file") } else {
+            c.ask("download", c.open.clone(), target)
+            c.say("Downloading")
+        }
+    } else if code == 'p' || code == 'P' {
+        c.ask(if code == 'p' { "pin" } else { "unpin" }, c.open.clone(), target)
+        c.say("Working")
+    } else if code == 't' || code == terminal.KEY_ENTER {
+        let thread = text_at(m, "thread")
+        c.show(.Thread(if thread.is_empty() { id } else { thread }))
+    }
+}
+
+priv fn Chat.compose(mut c: Chat, move draft: Draft, text: str) {
+    c.draft = move draft
+    c.pick = ""
+    c.input.clear()
+    let _ = c.input.insert(text)
+    c.say("")
+}
+
+/// One step back: from a panel, a pick, a draft, some text, then the pane.
+priv fn Chat.back(mut c: Chat) {
+    if !c.panel.is_empty() { c.panel = []
+    } else if !c.pick.is_empty() { c.pick = ""
+    } else if c.draft != .Message {
+        c.draft = .Message
+        c.input.clear()
+    } else if !c.input.is_empty() { c.input.clear()
+    } else if c.pane != .Room { c.show(.Room)
+    } else { return }
+    c.sure = false
+    c.say("")
+}
+
+const HELP: str = """
+Keys
+  Up, Down          choose a room; Enter with nothing typed opens it
+  Tab               pick a message; its keys are shown below
+  Shift-Tab         next space
+  PgUp, PgDn        scroll
+  Esc               back
+  Ctrl-C            quit
+
+Commands
+  /join ROOM   /leave   /dm @USER   /invite @USER   /topic TEXT
+  /kick @USER   /ban @USER   /unban @USER
+  /threads   /pins   /file PATH
+  /profile [@USER]   /name NEW NAME   /avatar PATH
+  /devices [@USER]   /verify [@USER]
+  //text sends a message that starts with a slash
+"""
 
 priv fn Chat.command(mut c: Chat, line: str) {
     let space = line.find(" ") ?? line.len()
     let name = line[0..space].clone()
     let rest = line[space..line.len()].trim()
+    let given = !rest.is_empty()
     let room = c.open.clone()
-    if name == "/join" && !rest.is_empty() { c.ask("join", rest, room_args(rest))
-    } else if name == "/dm" && !rest.is_empty() { c.ask("create", "", "{\"direct\":true,\"invite\":[${quote(rest)}]}")
-    } else if name == "/help" { c.say(COMMANDS)
+    let user = if given { "{\"user\":${quote(rest)}}" } else { "{}" }
+    if name == "/help" {
+        c.panel = HELP.lines()
+        c.say("Esc closes")
         return
-    } else if room.is_empty() { c.warn("Open a room first, or: /join ROOM  /dm @USER")
+    } else if name == "/join" && given { c.ask("join", rest, room_args(rest))
+    } else if name == "/dm" && given { c.ask("create", "", "{\"direct\":true,\"invite\":[${quote(rest)}]}")
+    } else if name == "/devices" { c.ask("devices", "", user)
+    } else if name == "/verify" { c.ask("verify_start", "", user)
+    } else if name == "/profile" { c.ask("profile", "", user)
+    } else if name == "/name" && given { c.ask("set_profile", "", "{\"name\":${quote(rest)}}")
+    } else if name == "/avatar" && given { c.ask("set_avatar", "", "{\"path\":${quote(rest)}}")
+    } else if room.is_empty() {
+        c.warn("Open a room first, or see /help")
         return
-    } else if name == "/invite" && !rest.is_empty() { c.ask("invite", room, room_args(room, ",\"user\":${quote(rest)}"))
-    } else if name == "/leave" && rest.is_empty() { c.ask("leave", room, room_args(room))
-    } else if name == "/file" && !rest.is_empty() { c.ask("send_file", room, room_args(room, ",\"path\":${quote(rest)}"))
-    } else if name == "/react" && !rest.is_empty() && !c.newest(false).is_empty() {
-        c.ask("react", room, room_args(room, ",\"event\":${quote(c.newest(false))},\"key\":${quote(rest)}"))
-    } else if name == "/edit" && !rest.is_empty() && !c.newest(true).is_empty() {
-        c.ask("edit", room, room_args(room, ",\"event\":${quote(c.newest(true))},\"body\":${quote(rest)}"))
-    } else if name == "/delete" && rest.is_empty() && !c.newest(true).is_empty() {
-        c.ask("redact", room, room_args(room, ",\"event\":${quote(c.newest(true))}"))
+    } else if name == "/threads" {
+        c.show(.Threads)
+        return
+    } else if name == "/pins" {
+        c.show(.Pins)
+        return
+    } else if one_of(name, ["/invite", "/kick", "/ban", "/unban"]) && given {
+        c.ask(name[1..name.len()].clone(), room, room_args(room, ",\"user\":${quote(rest)}"))
+    } else if name == "/leave" && !given { c.ask("leave", room, room_args(room))
+    } else if name == "/topic" { c.ask("set_room", room, room_args(room, ",\"topic\":${quote(rest)}"))
+    } else if name == "/file" && given { c.ask("send_file", room, room_args(room, ",\"path\":${quote(rest)}${c.thread_arg()}"))
     } else {
-        c.warn(COMMANDS)
+        c.warn("There is no such command, or something is missing: /help")
         return
     }
     c.say("Working")
+}
+
+priv fn Chat.thread_arg(c: Chat) -> str {
+    if c.pane is .Thread { root } { ",\"thread\":${quote(root)}" } else { "" }
 }
 
 pub fn Chat.submit_input(mut c: Chat) {
@@ -272,18 +560,34 @@ pub fn Chat.submit_input(mut c: Chat) {
         c.open_room(c.selected)
         return
     }
+    let target = match c.draft {
+        .Reply { event } | .Edit { event } | .React { event } => event.clone(),
+        .Message => "",
+    }
+    let acted = c.draft is .Edit { .. } || c.draft is .React { .. }
     // Two slashes send a message that starts with one.
-    if text.starts_with("/") && !text.starts_with("//") {
+    if acted {
+        let (op, key) = if c.draft is .Edit { .. } { ("edit", "body") } else { ("react", "key") }
+        c.ask(op, c.open.clone(), room_args(c.open, ",\"event\":${quote(target)},${quote(key)}:${quote(text)}"))
+        c.say("Sending")
+    } else if text.starts_with("/") && !text.starts_with("//") {
         c.command(text)
+        // What was refused stays, to be corrected.
+        if c.failed { return }
+    } else if c.pane == .Threads || c.pane == .Pins {
+        c.warn("Esc goes back to the room, where you can write")
+        return
     } else if c.open.is_empty() {
         c.warn("Open a room first: Up, Down, Enter with nothing typed")
         return
     } else {
         let body = if text.starts_with("//") { text[1..text.len()].clone() } else { text }
-        c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}"))
+        let reply = if target.is_empty() { "" } else { ",\"reply_to\":${quote(target)}" }
+        c.ask("send", c.open.clone(), room_args(c.open, ",\"body\":${quote(body)}$reply${c.thread_arg()}"))
         c.scroll = 0
         c.say("Sending")
     }
+    c.draft = .Message
     c.input.clear()
 }
 
@@ -304,11 +608,30 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
         }
         return .None
     }
+    if ev is terminal.Event.Focus { gained } {
+        c.focused = gained
+        return .None
+    }
     let terminal.Event.Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
     // The runtime ends the program on Ctrl-C when nobody else takes it.
     if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
-    if code == terminal.KEY_UP {
+    // With Ctrl, because someone may be in the middle of a sentence when a request comes in.
+    if c.verifying is .Some(_) && (tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev)) {
+        c.answer_verification(tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev))
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        c.back()
+    } else if code == terminal.KEY_TAB {
+        if (mods & terminal.MOD_SHIFT) != 0 { c.next_space()
+        } else if c.pick.is_empty() {
+            c.panel = []
+            c.pick_by(true)
+        } else { c.back() }
+    } else if !c.pick.is_empty() && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
+        c.on_pick_key(code)
+    } else if code == terminal.KEY_UP {
         if c.selected > 0 { c.selected -= 1 }
     } else if code == terminal.KEY_DOWN {
         if c.selected + 1 < c.rooms.len() { c.selected += 1 }
@@ -335,9 +658,10 @@ priv fn Chat.scroll_down(mut c: Chat, lines: u64) {
 }
 
 @derive(Copy, Eq)
-pub enum Look { Sender, Me, Body, Quiet }
+pub enum Look { Sender, Me, Body, Quiet, Image }
 
-pub struct Row { pub text: str, pub look: Look }
+/// `event` is the message a row belongs to, and `line` the line of a picture it shows.
+pub struct Row { pub text: str, pub look: Look, pub event: str = "", pub line: u64 = 0 }
 
 /// `text` in lines of at most `width` cells.
 pub fn wrap(text: str, width: u64) -> Vec<str> {
@@ -366,27 +690,33 @@ pub fn rows(c: Chat, width: u64) -> Vec<Row> {
     let last_ts: u64 = 0
     for text in c.messages {
         let m = cursor(text)
+        let event = text_at(m, "event_id")
         let sender = one_line(text_at(m, "sender"))
         let ts = number_at(m, "ts")
         if sender != last_sender || ts > last_ts + 300_000 {
             if !out.is_empty() { out.push(Row { text: "", look: .Body }) }
-            out.push(Row { text: "$sender  ${when(ts, c.now.ms, c.now.zone_s)}", look: if flag_at(m, "own") { .Me } else { .Sender } })
+            out.push(Row { text: "$sender  ${when(ts, c.now.ms, c.now.zone_s)}", look: if flag_at(m, "own") { .Me } else { .Sender }, event: event.clone() })
         }
         last_sender = sender
         last_ts = ts
         let marks = ""
         if flag_at(m, "edited") { marks.push(" (edited)") }
         if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
-        if !text_at(m, "thread").is_empty() { marks.push(" (thread)") }
+        if !text_at(m, "thread").is_empty() && c.pane == .Room { marks.push(" (thread)") }
+        if number_at(m, "thread_count") > 0 { marks.push(" (${number_at(m, "thread_count")} in thread)") }
         for line in wrap(safe("${body_of(m)}$marks"), width - std.num.min(width, 2)) {
-            out.push(Row { text: "  $line", look: .Body })
+            out.push(Row { text: "  $line", look: .Body, event: event.clone() })
+        }
+        if c.pictures.get_view(event) is .Some(p) {
+            // Two rows of pixels share a line of text.
+            for i in 0..(p.height + 1) / 2 { out.push(Row { text: "", look: .Image, event: event.clone(), line: i }) }
         }
         let reactions = raw_at(m, "reactions")
         if reactions != "null" {
             let shown = "  "
             let fields = cursor(reactions)
             while (fields.next_field() ?? .None) is .Some(f) { shown.push("${one_line(f.key_str() ?? "?")} ${f.value.as_u64() ?? 0}  ") }
-            out.push(Row { text: shown, look: .Quiet })
+            out.push(Row { text: shown, look: .Quiet, event: event.clone() })
         }
     }
     out
@@ -415,14 +745,23 @@ pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
             if !narrow || !list { draw_chat(mut c, mut v, th, chat_width, body) }
         }
         let pen = if c.failed { th.danger } else { th.quiet }
-        let status = if c.status.is_empty() { "${c.me}   Enter sends, PgUp scrolls, /help, Ctrl-C quits" } else { c.status.clone() }
+        let asked = if c.verifying is .Some(flow) {
+            if flow.state == "requested" { "${flow.who} wants to verify: Ctrl-Y accepts, Ctrl-N declines" } else if flow.state == "compare" { "Same emoji on ${flow.who}? Ctrl-Y they match, Ctrl-N they do not" } else { "Verifying ${flow.who}: waiting for the other side. Ctrl-N cancels" }
+        } else { "" }
+        let status = if !asked.is_empty() { asked } else if c.status.is_empty() { "${c.me}   Enter sends, Tab picks a message, /help, Ctrl-C quits" } else { c.status.clone() }
         v.text(" ${ui.tokens.fit(status, total.to_u64() - std.num.min(total.to_u64(), 2), .Right)}", tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, width: .Fill })
     }
 }
 
 priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: th.sunken, clip: true }) { mut v =>
-        let shown = height.to_u64()
+        let header = if c.spaces.is_empty() { 0u64 } else { 1u64 }
+        if header > 0 {
+            let name = "All rooms"
+            for s in c.spaces { if s.id == c.space { name = s.name.clone() } }
+            v.text(ui.tokens.fit("  $name (Shift-Tab)", width.to_u64(), .Right), tui.TextOptions { foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+        }
+        let shown = height.to_u64() - std.num.min(height.to_u64(), header)
         let first = if c.selected >= shown { c.selected + 1 - shown } else { 0 }
         for i in first..std.num.min(c.rooms.len(), first + shown) {
             let r = c.rooms[i]
@@ -442,32 +781,137 @@ priv fn draw_rooms(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, hei
 priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, height: u16) {
     v.col(tui.Box { width: .Fixed(width), height: .Fill, padding: .x(1), clip: true }) { mut v =>
         let inner = width.to_u64() - std.num.min(width.to_u64(), 2)
-        let title = if c.title.is_empty() { "vena" } else { c.title.clone() }
+        let title = if c.title.is_empty() { "vena" } else {
+            match c.pane {
+                .Room => c.title.clone(),
+                .Thread { .. } => "${c.title} > Thread",
+                .Threads => "${c.title} > Threads",
+                .Pins => "${c.title} > Pinned",
+            }
+        }
         v.text(ui.tokens.fit(title, inner, .Right), tui.TextOptions { foreground: th.title.foreground, attributes: th.title.attributes })
         // One line for the title, three for the input and its border.
         let space = if height > 5 { height.to_u64() - 4 } else { 1 }
-        let all = rows(c, inner)
-        let most = all.len() - std.num.min(all.len(), space)
-        c.scroll = std.num.min(c.scroll, most)
-        if c.scroll == most && most > 0 { c.load_older() }
-        let first = window_start(all.len(), space, c.scroll)
-        v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
-            for i in first..std.num.min(all.len(), first + space) {
-                let pen = match all[i].look {
-                    .Sender => th.accent,
-                    .Me => th.ok,
-                    .Body => th.text,
-                    .Quiet => th.quiet,
+        if c.verifying is .Some(flow) {
+            if flow.state == "compare" {
+                for line in wrap("Compare with ${flow.who}:\n\n${flow.emoji}\n\nThe same, in the same order?", inner) {
+                    v_text(mut v, line, th.title)
                 }
-                v.text(all[i].text, tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, height: .Fixed(1) })
+                return
             }
         }
+        if !c.panel.is_empty() {
+            for i in 0..std.num.min(c.panel.len(), space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
+            v.spacer(.Fixed(1), .Fill)
+        } else { draw_messages(mut c, mut v, th, inner, space) }
+        let drafting = match c.draft {
+            .Message => "",
+            .Reply { .. } => "Reply (Esc cancels)",
+            .Edit { .. } => "New text (Esc cancels)",
+            .React { .. } => "An emoji to react with (Esc cancels)",
+        }
+        let hint = if !drafting.is_empty() { drafting } else if c.pane is .Thread { .. } { "Message to this thread, Esc leaves it" } else { "Message, or /help" }
         c.input.sync_scroll(width - std.num.min(width, 4), 1)
-        tui.text_input_themed(mut v, "input", mut c.input, "Message, or /help", tui.TextInputOptions { border: .Rounded, height: .Fixed(3) })
+        let border = if c.draft == .Message { th.border_focus } else { th.warn.foreground }
+        tui.text_input_themed(mut v, "input", mut c.input, hint, tui.TextInputOptions { border: .Rounded, height: .Fixed(3), border_color: border })
     }
 }
 
-priv fn Chat.flush(mut c: Chat) needs { Bridge } {
+priv fn v_text(mut v: tui.View<Msg>, text: str, pen: tui.InkPen) {
+    v.text(text, tui.TextOptions { foreground: pen.foreground, attributes: pen.attributes, height: .Fixed(1) })
+}
+
+priv fn draw_messages(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u64, space: u64) {
+    let all = rows(c, inner)
+    let most = all.len() - std.num.min(all.len(), space)
+    // The picked message stays in the window, whichever way it was reached.
+    if !c.pick.is_empty() {
+        let top = all.len()
+        let end: u64 = 0
+        for i in 0..all.len() {
+            if all[i].event == c.pick {
+                top = std.num.min(top, i)
+                end = i + 1
+            }
+        }
+        if end > 0 {
+            let below = all.len() - end
+            if below < c.scroll { c.scroll = below }
+            if all.len() - top > c.scroll + space { c.scroll = all.len() - top - space }
+        }
+    }
+    c.scroll = std.num.min(c.scroll, most)
+    if c.scroll == most && most > 0 { c.load_older() }
+    let first = window_start(all.len(), space, c.scroll)
+    let last = std.num.min(all.len(), first + space)
+    c.load_pictures(all, first, last, inner)
+    v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
+        for i in first..last {
+            let row = all[i]
+            let on = !row.event.is_empty() && row.event == c.pick
+            let pen = match row.look {
+                .Sender => th.accent,
+                .Me => th.ok,
+                .Body | .Image => th.text,
+                .Quiet => th.quiet,
+            }
+            v.row_keyed("row-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if on { th.selected } else { th.base } }) { mut v =>
+                if row.look == .Image {
+                    if c.pictures.get_view(row.event) is .Some(p) { draw_line(mut v, p, row.line) }
+                } else { v_text(mut v, row.text, pen) }
+                if !row.event.is_empty() { v.on_click(.Pick(row.event.clone())) }
+            }
+        }
+    }
+}
+
+/// Asks for the pictures in view, once each.
+priv fn Chat.load_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, inner: u64) {
+    if !c.images { return }
+    for text in c.messages {
+        let m = cursor(text)
+        let id = text_at(m, "event_id")
+        if text_at(m, "type") != "image" || c.pictures.contains(id) { continue }
+        let seen = false
+        for i in first..last { if all[i].event == id { seen = true } }
+        if !seen { continue }
+        c.pictures.insert(id.clone(), Picture { width: 0, height: 0, pixels: [] })
+        let width = std.num.clamp(inner - std.num.min(inner, 4), 2, 48)
+        c.ask("preview", id, room_args(c.open, ",\"event\":${quote(id)},\"width\":$width,\"height\":28"))
+    }
+}
+
+/// One line of a picture: each cell shows two pixels, the upper as ink and the lower as ground.
+priv fn draw_line(mut v: tui.View<Msg>, p: Picture, line: u64) {
+    v.rich(tui.TextOptions { height: .Fixed(1) }) { mut v =>
+        v.span("  ")
+        let x: u64 = 0
+        while x < p.width {
+            let (upper, lower) = (pixel(p, x, line * 2), pixel(p, x, line * 2 + 1))
+            let run: u64 = 1
+            while x + run < p.width && pixel(p, x + run, line * 2) == upper && pixel(p, x + run, line * 2 + 1) == lower { run += 1 }
+            v.span(std.text.repeat("▀", run), tui.Style { foreground: upper, background: lower })
+            x += run
+        }
+    }
+}
+
+priv fn pixel(p: Picture, x: u64, y: u64) -> tui.Color {
+    let at = (y * p.width + x) * 3
+    if y >= p.height || at + 2 >= p.pixels.len() { return tui.Color {} }
+    tui.Color.rgb(p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
+}
+
+/// Sends what is due: requests to the bridge, notifications to the terminal.
+priv fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdio } {
+    let notices = std.mem.take(mut c.notices)
+    if !notices.is_empty() {
+        // One for all that came at once; a terminal without notifications rings its bell.
+        let (title, body) = notices[notices.len() - 1].clone()
+        let out = std.bytes.Bytes.new()
+        if !terminal.write_notification(mut out, caps.notify, caps.mux, title, body, 1) { out.push_byte(7) }
+        try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => c.notify = false }
+    }
     let requests = std.mem.take(mut c.outbox)
     for r in requests { submit(r.tag, r.op, r.args, Policy {}) }
 }
@@ -482,16 +926,25 @@ priv fn pump(done: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: t
     }
 }
 
-pub fn run_tui() -> u8 needs {
+pub fn run_tui(argv: Vec<str>) -> u8 needs {
     Bridge, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-} {
+} fails { Usage } {
+    let op = Op {
+        name: "tui", help: "Chat in the terminal.", effect: .Read
+        params: [
+            Param { name: "no_images", kind: .Flag, help: "Do not load pictures" },
+            Param { name: "no_notify", kind: .Flag, help: "Do not notify about new messages" },
+        ]
+    }
+    let options = cursor(parse_args(op, argv)?)
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("vena: `tui` needs a terminal; agents use the operations or `mcp`")
         return 2
     }
     let config = tui.RunConfig { title: "vena" }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(1024)
@@ -499,29 +952,36 @@ pub fn run_tui() -> u8 needs {
     let waker = wake.waker()
     let done = std.sync.Atomic.new(false)
     let chat = Chat.new(now())
+    chat.images = !flag_at(options, "no_images")
+    chat.notify = !flag_at(options, "no_notify")
     let status: i32 = 0
     follow("{}", Policy {})
-    chat.flush()
+    chat.flush(caps)
     scope {
         let pumping = fork { pump(done, inbox, waker) }
         status = tui.run(
             mut rt, mut chat, config, wake, inbox,
             { mut c, mut v =>
                 draw(mut c, mut v)
-                c.flush()
+                c.flush(caps)
             },
             { mut c, move msg =>
                 c.now = now()
                 match move msg {
                     .Bridge(json) => c.on_event_json(json),
                     .Open(at) => c.open_room(at),
+                    .Pick(event) => {
+                        c.panel = []
+                        c.pick = event
+                        c.say(PICK_KEYS)
+                    },
                 }
-                c.flush()
+                c.flush(caps)
                 tui.Action.Redraw
             },
             { mut c, ev, rx =>
                 let action = c.on_key(ev, rx)
-                c.flush()
+                c.flush(caps)
                 action
             },
         )

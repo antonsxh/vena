@@ -87,13 +87,41 @@ claude mcp add matrix -- vena mcp
 |---|---|
 | `--read-only` | Offers only tools that change nothing |
 | `--room ROOM` | Allows only this room; repeatable |
-| `--files FOLDER` | Offers `send_file` and `download`, inside this folder only |
+| `--files FOLDER` | Offers `send_file`, `download` and `set_avatar`, inside this folder only |
 
-Logging in, logging out and recovery keys are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
+Logging in, logging out, recovery keys and verification are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
 
 ## In the terminal
 
-Up and Down choose a room, and Enter with nothing typed opens it. PgUp, PgDn or the mouse wheel scroll. `/help` lists the commands, such as `/join`, `/dm`, `/react`, `/edit`, `/delete` and `/file`. Ctrl-C quits.
+Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a message, and then one key does the rest:
+
+| Key | | Key | |
+|---|---|---|---|
+| `r` | reply | `t` | open its thread |
+| `a` | react | `s` | save its file |
+| `u` | take your reaction back | `p` / `P` | pin / unpin |
+| `e` | edit, if it is yours | `d` `d` | delete for everyone |
+
+<p align="center">
+  <img src="assets/tui-picture.svg" alt="A photo of a sunset in the vena TUI, drawn with colored blocks" width="760">
+</p>
+
+- **Spaces:** Shift-Tab goes through them.
+- **Threads and pins:** `/threads` and `/pins` list them. Esc always goes one step back.
+- **Pictures** appear in the conversation as colored half blocks, in any terminal with true color. `--no-images` leaves them out.
+- **Notifications** follow your account's push rules and go to the terminal, which passes them to the desktop if it can and rings its bell if not. `--no-notify` turns them off.
+- `/help` lists the commands, among them `/verify`, `/devices`, `/profile` and `/ban`.
+
+## Verifying devices
+
+```sh
+vena devices            # yours, and which of them are verified
+vena verify             # compare emoji with your other device
+vena verify @friend:example.org
+vena verify --wait      # the other side starts
+```
+
+It works in the TUI as well, with `/verify`. Agents cannot do it: whoever says the emoji match vouches for it.
 
 ## Several at once
 
@@ -108,7 +136,7 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), readab
 | `src/spec.blood` | The operations. Command line, help, `schema` and MCP tools are all read from here |
 | `src/main.blood`, `src/mcp.blood`, `src/tui.blood` | The three ways in |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
-| `rust/src/ops.rs` | What each operation does |
+| `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |
 | `rust/src/host.rs` | Sharing one account between processes |
 
 ## Tests
@@ -122,11 +150,11 @@ The second needs a homeserver of your own with two fresh throwaway accounts (`re
 
 ## Not there yet
 
-- Verifying a device by comparing emoji. `recover` verifies this one with the recovery key instead.
+- Verifying with a QR code, and signing out other devices.
 - Logging in to servers that offer only OAuth 2.0, without passwords or SSO.
 - Sliding sync: the first sync of a large account takes a while.
-- Calls, polls and threads as a view of their own in the TUI.
-- In the TUI, picking a single message to answer or react to. `/react` takes the newest message from someone else, `/edit` and `/delete` your own last one.
+- Calls and polls.
+- Pictures in full resolution (Kitty graphics, Sixel).
 
 Blood is pre-alpha, and so is this. The compiler version is pinned in `package.blood`.
 

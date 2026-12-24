@@ -47,6 +47,7 @@ pub fn message_line(m: std.json.Cursor, n: Now) -> str {
     if flag_at(m, "edited") { marks.push(" (edited)") }
     if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
     if !text_at(m, "thread").is_empty() { marks.push(" (thread)") }
+    if number_at(m, "thread_count") > 0 { marks.push(" (${number_at(m, "thread_count")} in thread)") }
     let reactions = raw_at(m, "reactions")
     if reactions != "null" {
         let fields = cursor(reactions)
@@ -70,6 +71,13 @@ pub fn room_line(r: std.json.Cursor) -> str {
     "${one_line(text_at(r, "name"))}$marks\n    ${one_line(text_at(r, "room_id"))}\n"
 }
 
+pub fn device_line(d: std.json.Cursor, n: Now) -> str {
+    let marks = if !flag_at(d, "encryption") { "no encryption" } else if flag_at(d, "verified") { "verified" } else { "NOT verified" }
+    let seen = number_at(d, "last_seen")
+    let last = if seen > 0 { "  last seen ${when(seen, n.ms, n.zone_s)}" } else { "" }
+    one_line("${text_at(d, "device_id")}  $marks  ${text_at(d, "name")}$last${if flag_at(d, "current") { "  (this one)" } else { "" }}")
+}
+
 /// The answer of `op` for a terminal.
 pub fn describe(op: str, data: str, n: Now) -> str {
     let c = cursor(data)
@@ -79,8 +87,8 @@ pub fn describe(op: str, data: str, n: Now) -> str {
         if out.is_empty() { return "No rooms.\n" }
         return out
     }
-    if op == "messages" {
-        for m in list_at(c, "messages") { out.push(message_line(cursor(m), n)) }
+    if op == "messages" || op == "pins" || op == "threads" {
+        for m in list_at(c, if op == "threads" { "threads" } else { "messages" }) { out.push(message_line(cursor(m), n)) }
         let before = text_at(c, "before")
         if !before.is_empty() { out.push("Older: --before ${one_line(before)}\n") }
         return if out.is_empty() { "No messages.\n" } else { out }
@@ -98,6 +106,18 @@ pub fn describe(op: str, data: str, n: Now) -> str {
             for m in list_at(room, "messages") { out.push("  ${message_line(cursor(m), n)}") }
         }
         return if out.is_empty() { "Nothing unread.\n" } else { out }
+    }
+    if op == "devices" {
+        for d in list_at(c, "devices") { out.push("${device_line(cursor(d), n)}\n") }
+        return out
+    }
+    if op == "space" {
+        for r in list_at(c, "rooms") {
+            let room = cursor(r)
+            out.push(one_line("${text_at(room, "name")}  ${text_at(room, "room_id")}${if flag_at(room, "joined") { "  (joined)" } else { "" }}"))
+            out.push("\n")
+        }
+        return if out.is_empty() { "This space lists no rooms.\n" } else { out }
     }
     if op == "members" {
         for m in list_at(c, "members") {

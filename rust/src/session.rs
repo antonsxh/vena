@@ -14,7 +14,10 @@ use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::{RequestConfig, SyncSettings},
     encryption::{BackupDownloadStrategy, EncryptionSettings},
-    ruma::api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
+    ruma::{
+        api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
+        push::Action,
+    },
     store::RoomLoadSettings,
     sync::SyncResponse,
 };
@@ -28,6 +31,7 @@ use tokio::{
 use crate::{
     error::{OpError, chain},
     timeline,
+    verify::Flows,
 };
 
 /// The first sync of a large account is slow; later ones answer at once.
@@ -54,6 +58,7 @@ enum Sync {
 pub struct Session {
     pub client: Client,
     pub me: String,
+    pub flows: Flows,
     activity: Activity,
     sync: watch::Receiver<Sync>,
     task: tokio::task::JoinHandle<()>,
@@ -260,9 +265,10 @@ impl Session {
         let (state, sync) = watch::channel(Sync::Starting);
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
+        let flows = Flows::new(&client, events.clone());
         let task =
             tokio::spawn(keep_synced(client.clone(), me.clone(), activity.clone(), state, events));
-        Arc::new(Self { client, me, activity, sync, task })
+        Arc::new(Self { client, me, flows, activity, sync, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -371,7 +377,12 @@ async fn publish(
         for event in &update.timeline.events {
             let Ok(raw) = event.raw().deserialize_as_unchecked::<Value>() else { continue };
             if let Some(item) = timeline::classify(&raw, me) {
-                let _ = events.send(Arc::new(timeline::live(item, room_id.as_str(), &name)));
+                let mut live = timeline::live(item, room_id.as_str(), &name);
+                // What the account's push rules say, so that muted rooms stay quiet.
+                if raw["sender"] != me && event.push_actions().is_some_and(|a| a.iter().any(Action::should_notify)) {
+                    live["notify"] = json!(true);
+                }
+                let _ = events.send(Arc::new(live));
             }
         }
     }

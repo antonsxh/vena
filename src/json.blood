@@ -46,3 +46,5 @@ pub fn list_at(c: std.json.Cursor, key: str) -> Vec<str> {
 }
 
 pub fn cursor(s: str) -> std.json.Cursor from { s } { std.json.Cursor.new(s) }
+
+pub fn one_of(s: str, names: Vec<str>) -> bool { names.contains(s) }

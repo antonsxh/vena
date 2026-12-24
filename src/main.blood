@@ -85,6 +85,7 @@ vena: Matrix for agents, in the terminal
   vena tui                     chat in the terminal
   vena mcp                     serve agents over the Model Context Protocol
   vena listen [--room ROOM]    print live events, one JSON object a line
+  vena verify [@user:server]        verify a device or person by comparing emoji
   vena schema                  print every operation as JSON Schema
 
 Operations (`vena OPERATION --help` for the arguments):
@@ -101,6 +102,10 @@ MCP options:
   --read-only       offer only tools that change nothing
   --room ROOM       allow only this room (repeatable)
   --files FOLDER    offer send_file and download, inside this folder
+
+TUI options:
+  --no-images       do not load pictures
+  --no-notify       do not notify about new messages
 
 Everywhere:
   --home FOLDER     where the account is kept (or VENA_HOME; default ~/.local/share/vena)
@@ -175,7 +180,7 @@ pub fn say(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn complain(r: Reply, json: bool) -> u8 needs { std.sys.Stdio } {
+pub fn complain(r: Reply, json: bool) -> u8 needs { std.sys.Stdio } {
     let code = r.code()
     if json {
         std.sys.Stdio.eprintln("{\"error\":${r.error}}")
@@ -266,7 +271,7 @@ priv fn start(argv: Vec<str>) -> u8 needs {
     if g.help {
         return say(if op is .Some(o) { op_help(o) } else { help() })
     }
-    if op is .None && name != "tui" && name != "mcp" && name != "listen" {
+    if op is .None && name != "tui" && name != "mcp" && name != "listen" && name != "verify" {
         fail Usage { message: "there is no `$name`; `vena help` lists what there is" }
     }
     let json = g.json || (!g.human && !std.sys.Stdio.is_tty(1))
@@ -275,7 +280,8 @@ priv fn start(argv: Vec<str>) -> u8 needs {
     if op is .Some(o) { return run_op(o, rest, json)? }
     if name == "listen" { return listen(rest)? }
     if name == "mcp" { return serve_mcp(rest)? }
-    run_tui()
+    if name == "verify" { return verify(rest)? }
+    run_tui(rest)?
 }
 
 pub fn main() -> u8 {

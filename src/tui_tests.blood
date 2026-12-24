@@ -22,7 +22,7 @@ priv fn opened() -> Chat {
     let c = chat()
     reply(mut c, "rooms", "", ROOMS)
     c.open_room(0)
-    reply(mut c, "messages", "!a", "{\"messages\":[${message("$1", "one")}],\"before\":null}")
+    reply(mut c, "shown", "!a", "{\"messages\":[${message("$1", "one")}],\"before\":null}")
     let _ = asked(mut c)
     c
 }
@@ -35,11 +35,11 @@ priv fn screen(mut c: Chat, cols: u16, rows: u16) -> str {
 
 test "opening a room loads it, and showing it marks it read" {
     let c = chat()
-    assert asked(mut c) == ["status", "rooms"]
+    assert asked(mut c) == ["status", "verify_list", "rooms"]
     reply(mut c, "rooms", "", ROOMS)
     c.open_room(0)
     assert asked(mut c) == ["messages"]
-    reply(mut c, "messages", "!a", "{\"messages\":[${message("$1", "one")}]}")
+    reply(mut c, "shown", "!a", "{\"messages\":[${message("$1", "one")}]}")
     assert asked(mut c) == ["read"]
     assert c.rooms[0].unread == 0
 }
@@ -47,7 +47,7 @@ test "opening a room loads it, and showing it marks it read" {
 test "a late answer does not land in another room" {
     let c = opened()
     c.open_room(1)
-    reply(mut c, "messages", "!a", "{\"messages\":[${message("$9", "wrong")}]}")
+    reply(mut c, "shown", "!a", "{\"messages\":[${message("$9", "wrong")}]}")
     assert c.messages.is_empty()
 }
 
@@ -80,19 +80,199 @@ test "typing and Enter send to the open room" {
     assert c.input.is_empty()
 }
 
-test "commands act on the open room and mistakes stay in the input" {
+test "mistakes in commands stay in the input, and two slashes escape one" {
     let c = opened()
-    let _ = c.input.insert("/react 👍")
-    c.submit_input()
-    assert text_at(cursor(c.outbox[0].args), "event") == "$1"
-    let _ = asked(mut c)
     let _ = c.input.insert("//not a command")
     c.submit_input()
     assert text_at(cursor(c.outbox[0].args), "body") == "/not a command"
     let _ = asked(mut c)
     let _ = c.input.insert("/nonsense")
     c.submit_input()
+    assert c.failed && c.outbox.is_empty() && !c.input.is_empty()
+}
+
+priv fn key(mut c: Chat, code: u32, mods: u8 = 0) {
+    let _ = c.on_key(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"")
+}
+
+/// Three messages, the last of them mine and with a picture.
+priv fn talk() -> Chat {
+    let c = opened()
+    reply(mut c, "shown", "!a", r#"{"messages":[
+        {"event_id":"$1","sender":"@a:hs","ts":0,"type":"text","body":"one"},
+        {"event_id":"$2","sender":"@a:hs","ts":0,"type":"text","body":"two","thread":"$1"},
+        {"event_id":"$3","sender":"@me:hs","ts":0,"type":"image","body":"p.png","own":true,"media":{"filename":"p.png"}}]}"#)
+    let _ = asked(mut c)
+    c
+}
+
+priv fn sent(mut c: Chat) -> std.json.Cursor from { c } { cursor(c.outbox[c.outbox.len() - 1].args) }
+
+test "Tab picks the newest message and the arrows move the pick" {
+    let c = talk()
+    key(mut c, terminal.KEY_TAB)
+    assert c.pick == "$3"
+    key(mut c, terminal.KEY_UP)
+    assert c.pick == "$2"
+    key(mut c, terminal.KEY_UP)
+    key(mut c, terminal.KEY_UP)
+    assert c.pick == "$1"
+    key(mut c, terminal.KEY_ESCAPE)
+    assert c.pick.is_empty()
+}
+
+test "a reply goes to the picked message, once" {
+    let c = talk()
+    c.pick = "$2"
+    key(mut c, 'r')
+    key(mut c, 'o')
+    key(mut c, 'k')
+    key(mut c, terminal.KEY_ENTER)
+    assert c.outbox[0].op == "send" && text_at(sent(mut c), "reply_to") == "$2" && text_at(sent(mut c), "body") == "ok"
+    let _ = c.input.insert("next")
+    c.submit_input()
+    assert text_at(sent(mut c), "reply_to").is_empty()
+}
+
+test "reacting and editing act on the picked message" {
+    let c = talk()
+    c.pick = "$1"
+    key(mut c, 'a')
+    let _ = c.input.insert("👍")
+    c.submit_input()
+    assert c.outbox[0].op == "react" && text_at(sent(mut c), "event") == "$1" && text_at(sent(mut c), "key") == "👍"
+    c.pick = "$3"
+    key(mut c, 'e')
+    assert c.input.text() == "p.png"
+    c.input.clear()
+    let _ = c.input.insert("/new")
+    c.submit_input()
+    assert c.outbox[1].op == "edit" && text_at(sent(mut c), "body") == "/new"
+    let _ = asked(mut c)
+    c.pick = "$1"
+    key(mut c, 'e')
     assert c.failed && c.outbox.is_empty()
+}
+
+test "deleting takes two presses in a row" {
+    let c = talk()
+    c.pick = "$3"
+    key(mut c, 'd')
+    key(mut c, terminal.KEY_UP)
+    key(mut c, 'd')
+    assert c.outbox.is_empty()
+    key(mut c, 'd')
+    assert asked(mut c) == ["redact"]
+}
+
+test "a thread shows and sends only its own messages, and Esc leaves it" {
+    let c = talk()
+    c.pick = "$2"
+    key(mut c, 't')
+    assert text_at(sent(mut c), "thread") == "$1"
+    // The room's answer comes too late for this pane.
+    reply(mut c, "shown", "!a", "{\"messages\":[${message("$9", "room")}]}")
+    assert c.messages.is_empty()
+    reply(mut c, "shown", "!a $1", "{\"messages\":[${message("$1", "one")}]}")
+    c.on_event_json("{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$5", "elsewhere")}}")
+    assert c.messages.len() == 1
+    let _ = c.input.insert("hi")
+    c.submit_input()
+    assert text_at(sent(mut c), "thread") == "$1"
+    key(mut c, terminal.KEY_ESCAPE)
+    assert c.pane == .Room
+}
+
+test "Shift-Tab goes through the spaces" {
+    let c = chat()
+    reply(mut c, "rooms", "", r#"{"rooms":[
+        {"room_id":"!s","name":"Work","space":true,"state":"joined"},
+        {"room_id":"!a","name":"Alpha","state":"joined","spaces":["!s"]},
+        {"room_id":"!b","name":"Beta","state":"joined","spaces":[]}]}"#)
+    assert c.rooms.len() == 2
+    assert screen(mut c, 90, 12).contains("All rooms")
+    key(mut c, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert c.rooms.len() == 1 && c.rooms[0].name == "Alpha"
+    assert screen(mut c, 90, 12).contains("Work")
+    key(mut c, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert c.rooms.len() == 2
+}
+
+test "notifications come for what is not on screen" {
+    let c = opened()
+    let here = "{\"type\":\"message\",\"notify\":true,\"room_id\":\"!a\",\"room_name\":\"Alpha\",\"message\":${message("$7", "x")}}"
+    c.on_event_json(here)
+    assert c.notices.is_empty()
+    c.on_event_json("{\"type\":\"message\",\"notify\":true,\"room_id\":\"!b\",\"room_name\":\"Beta\",\"message\":${message("$8", "psst")}}")
+    assert c.notices.len() == 1 && c.notices[0].0 == "Beta" && c.notices[0].1 == "@a:hs: psst"
+    c.on_event_json("{\"type\":\"message\",\"room_id\":\"!b\",\"room_name\":\"Beta\",\"message\":${message("$8", "muted")}}")
+    assert c.notices.len() == 1
+    let _ = c.on_key(terminal.Event.Focus { gained: false }, b"")
+    c.on_event_json(here)
+    assert c.notices.len() == 2
+    c.notify = false
+    c.on_event_json(here)
+    assert c.notices.len() == 2
+}
+
+test "a picture is asked for once and drawn in blocks" {
+    let c = talk()
+    let _ = screen(mut c, 90, 20)
+    let _ = screen(mut c, 90, 20)
+    assert asked(mut c) == ["preview"]
+    reply(mut c, "preview", "$3", r#"{"width":2,"height":3,"pixels":"ff000000ff000000ffffffff102030405060"}"#)
+    let .Some(p) = c.pictures.get_cloned("$3") else { assert false; return }
+    assert p.pixels.len() == 18 && p.pixels[0] == 255
+    let lines = [r.line for r in rows(c, 60) if r.look == .Image]
+    assert lines.len() == 2
+    assert screen(mut c, 90, 20).contains("▀▀")
+    c.images = false
+    c.pictures = Map.new()
+    let _ = screen(mut c, 90, 20)
+    assert c.outbox.is_empty()
+}
+
+test "a picture that does not add up is an empty one" {
+    assert picture(cursor(r#"{"width":100,"height":100,"pixels":"ff"}"#)).pixels.is_empty()
+    assert picture(cursor(r#"{"width":18446744073709551615,"height":2,"pixels":""}"#)).width == 0
+    assert picture(cursor("null")).width == 0
+}
+
+test "a verification is answered with Ctrl-Y and Ctrl-N, never by typing" {
+    let c = opened()
+    let step = fn_step("requested")
+    c.on_event_json(step)
+    key(mut c, 'y')
+    assert c.outbox.is_empty() && c.input.text() == "y"
+    key(mut c, 'y', terminal.MOD_CTRL)
+    assert text_at(sent(mut c), "answer") == "accept"
+    c.on_event_json(fn_step("compare"))
+    assert screen(mut c, 90, 20).contains("Dog")
+    key(mut c, 'n', terminal.MOD_CTRL)
+    assert text_at(sent(mut c), "answer") == "mismatch"
+    c.on_event_json(fn_step("cancelled"))
+    assert c.verifying is .None && c.failed
+}
+
+priv fn fn_step(state: str) -> str {
+    "{\"type\":\"verification\",\"flow\":\"f\",\"state\":\"$state\",\"user_id\":\"@me:hs\",\"device_id\":\"D\",\"reason\":\"r\",\"emoji\":[{\"symbol\":\"🐶\",\"name\":\"Dog\"}]}"
+}
+
+test "the picked message is scrolled into view" {
+    let c = opened()
+    c.messages = [message("$$m$i", "line $i") for i in 0..40]
+    c.pick = "$$m3"
+    let text = screen(mut c, 90, 12)
+    assert text.contains("line 3\n") && !text.contains("line 39")
+}
+
+test "help and lists close with Esc" {
+    let c = opened()
+    let _ = c.input.insert("/help")
+    c.submit_input()
+    assert screen(mut c, 90, 40).contains("Shift-Tab")
+    key(mut c, terminal.KEY_ESCAPE)
+    assert screen(mut c, 90, 40).contains("one")
 }
 
 test "the screen shows rooms, messages and the input" {

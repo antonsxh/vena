@@ -93,7 +93,7 @@ class Screen:
     def __init__(self, account):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.environ.update(TERM="xterm-256color", COLUMNS="100", LINES="30")
+            os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", COLUMNS="100", LINES="30")
             os.execv(BIN, account.cmd("tui"))
         import fcntl, struct, termios
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
@@ -133,6 +133,16 @@ def new_room(a, b, *options):
 
 def bodies(account, room, **kw):
     return [m["body"] for m in account.ok("messages", room, **kw)["messages"]]
+
+
+def png(width, height, color=(255, 0, 0)):
+    """A plain PNG, by hand."""
+    import struct, zlib
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = (b"\0" + bytes(color) * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def test_errors(a, b, room):
@@ -210,6 +220,79 @@ def test_recovery(a, b, room):
     second.fails("forbidden", 5, "recover", env={"VENA_RECOVERY_KEY": "wrong"})
     assert second.ok("recover", stdin=key + "\n")["device_verified"]
     assert bodies(second, room)[-1] == "from before"
+    second.ok("logout")
+
+
+def test_moderation(a, b, room):
+    event = b.ok("send", room, "pin me")["event_id"]
+    a.ok("pin", room, event)
+    assert [m["body"] for m in b.ok("pins", room)["messages"]] == ["pin me"]
+    a.ok("unpin", room, event)
+    assert b.ok("pins", room)["messages"] == []
+    a.ok("react", room, event, "👍")
+    a.ok("react", room, event, "🎉")
+    assert a.ok("unreact", room, event, "--key", "👍")["removed"] == ["👍"]
+    assert b.ok("messages", room)["messages"][-1]["reactions"] == {"🎉": 1}
+    b.fails("not_found", 4, "unreact", room, event)
+    b.fails("forbidden", 5, "ban", room, a.user)
+    a.ok("ban", room, b.user, "--reason", "test")
+    b.fails("forbidden", 5, "join", room)
+    a.ok("unban", room, b.user)
+    a.ok("invite", room, b.user)
+    b.ok("join", room)
+
+
+def test_profile(a, b, room):
+    name = f"Name {uuid.uuid4().hex[:6]}"
+    a.ok("set-profile", name)
+    (WORK / "avatar.png").write_bytes(png(8, 8))
+    a.ok("set-avatar", str(WORK / "avatar.png"))
+    got = b.ok("profile", a.user)
+    assert got["name"] == name and got["avatar_url"].startswith("mxc://")
+    a.fails("invalid_args", 2, "set-avatar", __file__)
+
+
+def test_threads(a, b, room):
+    root = a.ok("send", room, "topic")["event_id"]
+    for i in range(2):
+        b.ok("send", room, f"answer {i}", "--thread", root)
+    found = a.ok("threads", room)["threads"]
+    assert [(t["event_id"], t["thread_count"]) for t in found] == [(root, 2)]
+
+
+def test_spaces(a, b, room):
+    space = a.ok("create", "--name", f"space {uuid.uuid4().hex[:6]}", "--space")["room_id"]
+    a.fails("invalid_args", 2, "space-add", room, room)
+    a.ok("space-add", space, room)
+    assert [(r["room_id"], r["joined"]) for r in a.ok("space", space)["rooms"]] == [(room, True)]
+    parents = {r["room_id"]: r["spaces"] for r in a.ok("rooms")["rooms"]}
+    assert parents[room] == [space]
+    a.ok("space-remove", space, room)
+    assert a.ok("space", space)["rooms"] == []
+
+
+def test_verification(a, b, room):
+    """Two devices of one account compare emoji, one asking and one waiting to be asked."""
+    second = Account("verifying", a.user, a.password)
+    second.login()
+    device = second.ok("status")["device_id"]
+    listed = {d["device_id"]: d["verified"] for d in a.ok("devices")["devices"]}
+    assert listed[device] is False
+
+    def talk(account, *args):
+        """Answers y to everything, and returns what was shown."""
+        p = subprocess.Popen(account.cmd("verify", *args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        out, _ = p.communicate("y\ny\ny\n", timeout=40)
+        return p.returncode, [line.strip() for line in out.splitlines() if "   " in line.strip()]
+
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(talk, second, "--wait")
+        time.sleep(3)
+        asking = pool.submit(talk, a, "--device", device)
+        (code1, emoji1), (code2, emoji2) = waiting.result(), asking.result()
+    assert (code1, code2) == (0, 0) and emoji1 and emoji1 == emoji2, (code1, code2, emoji1, emoji2)
+    listed = {d["device_id"]: d["verified"] for d in a.ok("devices")["devices"]}
+    assert listed[device] is True
     second.ok("logout")
 
 
@@ -331,6 +414,18 @@ def test_tui(a, b, room):
     assert got["message"]["sender"] == b.user
     a.ok("send", room, "arrives live")
     s.until("arrives live")
+    # Tab picks the newest message, r answers it.
+    s.type("\tr")
+    s.until("Reply")
+    s.type("picked answer\r")
+    s.until("(reply)")
+    assert a.ok("messages", room)["messages"][-1]["reply_to"]
+    # The room is encrypted, so the picture went through the bridge to get here: red, in half blocks.
+    (WORK / "red.png").write_bytes(png(40, 20))
+    s.type("")
+    a.ok("send-file", room, str(WORK / "red.png"))
+    s.until("▀")
+    assert b"38;2;255;0;0" in s.seen or b"38:2::255:0:0" in s.seen, s.seen[-800:]
     assert s.quit() == 0
     assert b"\x1b[?1049l" in s.seen, "the terminal was not restored"
 

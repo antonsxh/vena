@@ -110,6 +110,18 @@ pub fn ops() -> Vec<Op> {
             ]
         },
         Op {
+            name: "threads"
+            help: "List the threads of a room by their first message, latest first. Read one with `messages` and its event ID as `thread`."
+            effect: .Read
+            params: [room_arg(), limit_opt("threads"), opt("before", .Text, "The `before` token of an earlier answer")]
+        },
+        Op {
+            name: "pins"
+            help: "Show the pinned messages of a room, last pinned first."
+            effect: .Read
+            params: [room_arg(), limit_opt("messages")]
+        },
+        Op {
             name: "event"
             help: "Show one event, also as raw Matrix JSON."
             effect: .Read
@@ -157,11 +169,31 @@ pub fn ops() -> Vec<Op> {
             params: [room_arg(), event_arg(), arg("key", "The emoji")]
         },
         Op {
+            name: "unreact"
+            help: "Take back your own reactions to a message."
+            effect: .Write
+            params: [room_arg(), event_arg(), opt("key", .Text, "Only this emoji; all of yours by default")]
+        },
+        Op {
             name: "redact"
             help: "Delete a message or reaction for everyone. Cannot be undone."
             effect: .Destroy
             idempotent: true
             params: [room_arg(), event_arg(), opt("reason", .Text, "Why, visible to the room")]
+        },
+        Op {
+            name: "pin"
+            help: "Pin a message to its room."
+            effect: .Write
+            idempotent: true
+            params: [room_arg(), event_arg()]
+        },
+        Op {
+            name: "unpin"
+            help: "Unpin a message."
+            effect: .Write
+            idempotent: true
+            params: [room_arg(), event_arg()]
         },
         Op {
             name: "read"
@@ -216,6 +248,7 @@ pub fn ops() -> Vec<Op> {
                 opt("direct", .Flag, "A direct chat"),
                 opt("public", .Flag, "Anyone may join; not encrypted"),
                 opt("unencrypted", .Flag, "Do not encrypt a private room"),
+                opt("space", .Flag, "A space, which groups rooms, instead of a room"),
             ]
         },
         Op {
@@ -244,11 +277,69 @@ pub fn ops() -> Vec<Op> {
             params: [room_arg(), arg("user", "User ID, like @name:server"), opt("reason", .Text, "Why, visible to the room")]
         },
         Op {
+            name: "ban"
+            help: "Remove a user from a room and keep them out."
+            effect: .Destroy
+            idempotent: true
+            params: [room_arg(), arg("user", "User ID, like @name:server"), opt("reason", .Text, "Why, visible to the room")]
+        },
+        Op {
+            name: "unban"
+            help: "Let a banned user be invited or join again."
+            effect: .Write
+            params: [room_arg(), arg("user", "User ID, like @name:server"), opt("reason", .Text, "Why, visible to the room")]
+        },
+        Op {
             name: "set_room"
             help: "Change the name or topic of a room."
             effect: .Write
             idempotent: true
             params: [room_arg(), opt("name", .Text, "New name"), opt("topic", .Text, "New topic; empty clears it")]
+        },
+        Op {
+            name: "space"
+            help: "List the rooms of a space, joined or not."
+            effect: .Read
+            params: [Param { name: "room", kind: .Text, help: "The space: ID, #alias or exact name", required: true, positional: true }, limit_opt("rooms")]
+        },
+        Op {
+            name: "space_add"
+            help: "List a room in a space."
+            effect: .Write
+            idempotent: true
+            params: [arg("space", "The space: ID, #alias or exact name"), room_arg()]
+        },
+        Op {
+            name: "space_remove"
+            help: "Take a room out of a space. The room itself stays."
+            effect: .Write
+            idempotent: true
+            params: [arg("space", "The space: ID, #alias or exact name"), room_arg()]
+        },
+        Op {
+            name: "profile"
+            help: "Show the display name and avatar of a user, or your own."
+            effect: .Read
+            params: [Param { name: "user", kind: .Text, help: "User ID; yourself by default", positional: true }]
+        },
+        Op {
+            name: "set_profile"
+            help: "Change your display name, everywhere."
+            effect: .Write
+            idempotent: true
+            params: [arg("name", "The new display name")]
+        },
+        Op {
+            name: "set_avatar"
+            help: "Change your avatar to an image file."
+            effect: .Write
+            params: [arg("path", "The image")]
+        },
+        Op {
+            name: "devices"
+            help: "List the devices of your account, or of another user, and whether each is verified."
+            effect: .Read
+            params: [Param { name: "user", kind: .Text, help: "User ID; yourself by default", positional: true }]
         },
         Op {
             name: "login"

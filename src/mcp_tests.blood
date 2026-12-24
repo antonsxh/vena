@@ -43,7 +43,7 @@ test "bad arguments come back as a result the model can read" {
 
 test "logging in and files are not offered unasked" {
     let tools = anyone().tools()
-    for hidden in ["login", "logout", "recover", "create_recovery", "send_file", "download"] {
+    for hidden in ["login", "logout", "recover", "create_recovery", "send_file", "download", "set_avatar"] {
         assert !tools.contains("{\"name\":\"$hidden\"")
         assert answer(anyone(), call_line(hidden, "{}")).contains("no tool")
     }
@@ -61,5 +61,6 @@ test "read-only offers nothing that changes anything" {
 test "a room limit travels with every call and removes the ways around it" {
     let o = Offer { policy: Policy { rooms: ["!a:hs"] } }
     assert o.policy.json() == "{\"rooms\":[\"!a:hs\"]}"
+    assert answer(o, call_line("set_profile", "{\"name\":\"x\"}")).contains("no tool")
     assert answer(o, call_line("join", "{\"room\":\"#b:hs\"}")).contains("no tool")
 }

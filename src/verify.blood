@@ -1,0 +1,89 @@
+/// Verifying a device or a person by comparing emoji, on the command line.
+///
+/// This is for people: whoever says "they match" vouches for it, so agents do not get it as a tool.
+namespace vena
+
+/// `🐶 Dog  🔑 Key ...`, from a `verification` event at its `compare` step.
+pub fn emoji_line(step: std.json.Cursor) -> str {
+    let parts = [one_line("${text_at(cursor(e), "symbol")} ${text_at(cursor(e), "name")}") for e in list_at(step, "emoji")]
+    if parts.is_empty() { "Numbers: ${one_line(raw_at(step, "numbers"))}" } else { std.text.join(parts, "   ") }
+}
+
+priv fn answer_flow(flow: str, word: str) -> Reply needs { Bridge } {
+    call("verify_answer", "{\"flow\":${quote(flow)},\"answer\":${quote(word)}}", Policy {})
+}
+
+/// A line from the terminal; true for yes. The end of input is a no.
+priv fn agreed(mut lines: std.io.StdinLineReader, question: str) -> bool needs { std.sys.Stdio } {
+    let _ = say("$question [y/n] ")
+    let line = try { lines.next_line()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None,
+    }
+    if line is .Some(text) { text.trim() == "y" || text.trim() == "yes" } else { false }
+}
+
+pub fn verify(argv: Vec<str>) -> u8 needs { Bridge, std.sys.Stdio } fails { Usage } {
+    let op = Op {
+        name: "verify", help: "Verify a device or a person by comparing emoji.", effect: .Write
+        params: [
+            Param { name: "user", kind: .Text, help: "Whom to verify; your own other devices by default", positional: true },
+            Param { name: "device", kind: .Text, help: "Only this device ID" },
+            Param { name: "wait", kind: .Flag, help: "Wait to be asked instead of asking" },
+        ]
+    }
+    let args = parse_args(op, argv)?
+    let c = cursor(args)
+    let first = call("rooms", "{\"limit\":1}", Policy {})
+    if !first.ok { return complain(first, !std.sys.Stdio.is_tty(2)) }
+    follow("{}", Policy {})
+    let flow = ""
+    if flag_at(c, "wait") {
+        let _ = say("Waiting to be asked. Start the verification on the other device.\n")
+    } else {
+        let parts: Vec<str> = []
+        for key in ["user", "device"] {
+            if !text_at(c, key).is_empty() { parts.push("${quote(key)}:${quote(text_at(c, key))}") }
+        }
+        let started = call("verify_start", "{${std.text.join(parts, ",")}}", Policy {})
+        if !started.ok {
+            Bridge.close()
+            return complain(started, !std.sys.Stdio.is_tty(2))
+        }
+        flow = text_at(cursor(started.data), "flow")
+        let _ = say("Accept the request on the other device.\n")
+    }
+    // One reader for all questions: it may read ahead.
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    let outcome: Option<u8> = .None
+    while outcome is .None {
+        let event = next_event(60_000)
+        if event.is_empty() { continue }
+        let step = cursor(event)
+        if text_at(step, "type") != "verification" { continue }
+        let id = text_at(step, "flow")
+        let state = text_at(step, "state")
+        if flow.is_empty() && state == "requested" {
+            let who = one_line("${text_at(step, "user_id")}, device ${text_at(step, "device_id")}")
+            if agreed(mut lines, "$who wants to verify. Accept?") {
+                flow = id.clone()
+                let _ = answer_flow(id, "accept")
+            } else { let _ = answer_flow(id, "cancel") }
+            continue
+        }
+        if id != flow { continue }
+        if state == "compare" {
+            let _ = say("\n  ${emoji_line(step)}\n\n")
+            let _ = answer_flow(id, if agreed(mut lines, "Does the other device show the same, in the same order?") { "match" } else { "mismatch" })
+        } else if state == "confirmed" {
+            let _ = say("Waiting for the other side to confirm.\n")
+        } else if state == "done" {
+            let _ = say("Verified.\n")
+            outcome = .Some(0)
+        } else if state == "cancelled" {
+            std.sys.Stdio.eprintln(safe("vena: not verified: ${text_at(step, "reason")}"))
+            outcome = .Some(1)
+        }
+    }
+    Bridge.close()
+    outcome ?? 1
+}

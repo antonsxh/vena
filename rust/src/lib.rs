@@ -8,6 +8,7 @@ mod host;
 mod ops;
 mod session;
 mod timeline;
+mod verify;
 
 use std::{
     cell::RefCell,

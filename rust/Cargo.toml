@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = "0.3"
 mime_guess = "2"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
 # The SDK is optimised once and stays built. This crate only hands JSON around, and optimising the
 # SDK's futures again inside it took minutes a build; LTO would redo all of it.
