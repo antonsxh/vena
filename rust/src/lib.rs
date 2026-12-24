@@ -65,10 +65,8 @@ unsafe fn json_in(ptr: *const u8, len: usize) -> Option<Value> {
 
 fn bridge(config: &Value) -> Result<Bridge, OpError> {
     let folder = config["data_dir"].as_str().ok_or_else(|| OpError::invalid("no data folder"))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let (sender, receiver) = channel();
     let engine = Arc::new(Engine::new(std::path::absolute(folder)?, sender.clone())?);
     let submitted = Mutex::new(JoinSet::new());
@@ -211,7 +209,8 @@ pub unsafe extern "C" fn vena_take(out: *mut u8, cap: usize) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn vena_close() {
     let Some(bridge) = BRIDGE.get() else { return };
-    let submitted = std::mem::take(&mut *bridge.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let submitted =
+        std::mem::take(&mut *bridge.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let close = async {
         bridge.engine.end_waits();
         submitted.join_all().await;

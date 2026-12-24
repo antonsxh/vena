@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/antonsxh/vena/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/antonsxh/vena/ci.yml?branch=main&label=CI&labelColor=14070b"></a>
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-e11d3f?labelColor=14070b"></a>
   <img alt="Written in Blood" src="https://img.shields.io/badge/written_in-Blood-e11d3f?labelColor=14070b">
   <img alt="Built on matrix-rust-sdk" src="https://img.shields.io/badge/built_on-matrix--rust--sdk-e11d3f?labelColor=14070b">
@@ -142,11 +143,11 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), readab
 ## Tests
 
 ```sh
-./build.sh test
-tests/e2e.py http://localhost:8008 @alice:localhost PASSWORD @bob:localhost PASSWORD
+./build.sh test   # unit tests
+tests/e2e.sh      # everything else, against a Synapse it starts itself (pip install matrix-synapse)
 ```
 
-The second needs a homeserver of your own with two fresh throwaway accounts (`recovery` works only once per account). Name tests at the end to run only those; groups with their own accounts can run at the same time.
+Both run on every push. `tests/e2e.py` runs single tests against a homeserver of your choice.
 
 ## Not there yet
 

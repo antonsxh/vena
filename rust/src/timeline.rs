@@ -100,8 +100,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     } else if mentions(content, body, me) {
         out.insert("mentions_me".into(), json!(true));
     }
-    let falling_back =
-        content.pointer("/m.relates_to/is_falling_back") == Some(&Value::Bool(true));
+    let falling_back = content.pointer("/m.relates_to/is_falling_back") == Some(&Value::Bool(true));
     if let Some(reply_to) = reply_to.filter(|_| !falling_back) {
         out.insert("reply_to".into(), json!(reply_to));
     }
@@ -237,21 +236,34 @@ mod tests {
     }
 
     fn edit(id: &str, sender: &str, target: &str, body: &str) -> Value {
-        related(id, sender, "m.room.message", json!({
+        related(
+            id,
+            sender,
+            "m.room.message",
+            json!({
             "msgtype": "m.text", "body": format!("* {body}"), "m.new_content": {"body": body},
-            "m.relates_to": {"rel_type": "m.replace", "event_id": target}}))
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target}}),
+        )
     }
 
     fn reaction(id: &str, sender: &str, target: &str, key: &str) -> Value {
-        related(id, sender, "m.reaction", json!({
-            "m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}))
+        related(
+            id,
+            sender,
+            "m.reaction",
+            json!({
+            "m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}}),
+        )
     }
 
     #[test]
     fn plain_messages_are_flat() {
         let got = fold(&[message("$1", "@a:hs", "hi @me:hs"), message("$2", ME, "yo")], ME);
-        assert_eq!(got[0], json!({"event_id": "$1", "sender": "@a:hs", "ts": 5, "type": "text",
-                                  "body": "hi @me:hs", "mentions_me": true}));
+        assert_eq!(
+            got[0],
+            json!({"event_id": "$1", "sender": "@a:hs", "ts": 5, "type": "text",
+                                  "body": "hi @me:hs", "mentions_me": true})
+        );
         assert_eq!(got[1]["own"], json!(true));
     }
 
@@ -261,7 +273,10 @@ mod tests {
         assert_eq!(fold(&events, ME)[0]["body"], "old");
         let events = [message("$1", "@a:hs", "old"), edit("$2", "@a:hs", "$1", "new")];
         let got = fold(&events, ME);
-        assert_eq!((got.len(), &got[0]["body"], &got[0]["edited"]), (1, &json!("new"), &json!(true)));
+        assert_eq!(
+            (got.len(), &got[0]["body"], &got[0]["edited"]),
+            (1, &json!("new"), &json!(true))
+        );
     }
 
     #[test]
@@ -317,9 +332,14 @@ mod tests {
 
     #[test]
     fn media_is_described_and_undecryptable_events_are_shown() {
-        let image = related("$1", "@a:hs", "m.room.message", json!({
+        let image = related(
+            "$1",
+            "@a:hs",
+            "m.room.message",
+            json!({
             "msgtype": "m.image", "body": "look", "filename": "a.png", "url": "mxc://hs/1",
-            "info": {"mimetype": "image/png", "size": 3}}));
+            "info": {"mimetype": "image/png", "size": 3}}),
+        );
         let got = fold(&[image, related("$2", "@a:hs", "m.room.encrypted", json!({}))], ME);
         assert_eq!(got[0]["media"], json!({"filename": "a.png", "mime": "image/png", "size": 3}));
         assert_eq!(got[1]["type"], "undecryptable");
@@ -329,7 +349,8 @@ mod tests {
     fn wait_never_matches_own_messages() {
         let events = [message("$1", "@a:hs", "Deploy DONE"), message("$2", ME, "deploy done")];
         let got = fold(&events, ME);
-        let want = Want { room: Some("!r".into()), contains: Some("done".into()), ..Want::default() };
+        let want =
+            Want { room: Some("!r".into()), contains: Some("done".into()), ..Want::default() };
         assert!(want.matches("!r", &got[0]));
         assert!(!want.matches("!other", &got[0]));
         assert!(!want.matches("!r", &got[1]));

@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Prints the licences of everything linked into vena, for the release archive."""
+import json, subprocess, sys
+from pathlib import Path
+
+meta = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "rust/Cargo.toml",
+     "--filter-platform", "x86_64-unknown-linux-gnu"]))
+print("Vena links the following libraries. The source of each is at the address given.\n")
+texts = {}
+for package in sorted(meta["packages"], key=lambda p: p["name"]):
+    if package["name"] == "vena-ffi":
+        continue
+    source = package["repository"] or f"https://crates.io/crates/{package['name']}"
+    print(f"{package['name']} {package['version']}  {package['license'] or 'see its source'}  {source}")
+    for file in sorted(Path(package["manifest_path"]).parent.iterdir()):
+        if file.is_file() and file.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE")):
+            texts.setdefault(file.read_text(errors="replace").strip(), []).append(package["name"])
+for text, names in texts.items():
+    print(f"\n{'=' * 80}\n{', '.join(sorted(set(names)))}\n{'=' * 80}\n\n{text}")
+for file in sys.argv[1:]:
+    print(f"\n{'=' * 80}\nBlood ({Path(file).name})\n{'=' * 80}\n\n{Path(file).read_text(errors='replace').strip()}")

@@ -86,7 +86,9 @@ impl From<matrix_sdk::Error> for OpError {
             let message = format!("homeserver answered {status} {errcode}: {api}");
             let result = Self::new(code, message);
             return if code == "not_logged_in" {
-                result.hint("the session is no longer valid: `vena logout --local`, then `vena login`")
+                result.hint(
+                    "the session is no longer valid: `vena logout --local`, then `vena login`",
+                )
             } else {
                 result
             };

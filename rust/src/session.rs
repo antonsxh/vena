@@ -86,7 +86,8 @@ impl Activity {
             for (room_id, update) in &response.rooms.joined {
                 let newest = update.timeline.events.iter().filter_map(|event| {
                     let raw = event.raw().deserialize_as_unchecked::<Value>().ok()?;
-                    let said = matches!(timeline::classify(&raw, ""), Some(timeline::Item::Message(_)));
+                    let said =
+                        matches!(timeline::classify(&raw, ""), Some(timeline::Item::Message(_)));
                     raw["origin_server_ts"].as_u64().filter(|_| said)
                 });
                 if let Some(newest) = newest.max() {
@@ -340,7 +341,8 @@ async fn keep_synced(
             Err(error) => {
                 let error = OpError::from(error);
                 let fatal = error.code == "not_logged_in";
-                let _ = events.send(Arc::new(json!({ "type": "sync_error", "error": error.to_json() })));
+                let _ = events
+                    .send(Arc::new(json!({ "type": "sync_error", "error": error.to_json() })));
                 // A dropped connection later on does not make what we have unusable.
                 if first || fatal {
                     state.send_replace(Sync::Failed(error));
@@ -379,7 +381,9 @@ async fn publish(
             if let Some(item) = timeline::classify(&raw, me) {
                 let mut live = timeline::live(item, room_id.as_str(), &name);
                 // What the account's push rules say, so that muted rooms stay quiet.
-                if raw["sender"] != me && event.push_actions().is_some_and(|a| a.iter().any(Action::should_notify)) {
+                if raw["sender"] != me
+                    && event.push_actions().is_some_and(|a| a.iter().any(Action::should_notify))
+                {
                     live["notify"] = json!(true);
                 }
                 let _ = events.send(Arc::new(live));

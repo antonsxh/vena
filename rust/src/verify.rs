@@ -48,13 +48,15 @@ impl Flows {
         let flows = Self { open: Arc::default(), events };
         // From another device of ours, or from a stranger's.
         let incoming = flows.clone();
-        client.add_event_handler(move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
-            let flows = incoming.clone();
-            async move {
-                let id = event.content.transaction_id.to_string();
-                flows.arrived(&client, &event.sender, &id).await;
-            }
-        });
+        client.add_event_handler(
+            move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let flows = incoming.clone();
+                async move {
+                    let id = event.content.transaction_id.to_string();
+                    flows.arrived(&client, &event.sender, &id).await;
+                }
+            },
+        );
         // Other people ask in the direct chat.
         let incoming = flows.clone();
         client.add_event_handler(
@@ -204,7 +206,8 @@ impl Flows {
     pub async fn start(&self, client: &Client, user: &UserId, device: Option<&str>) -> OpResult {
         let methods = vec![VerificationMethod::SasV1];
         let encryption = client.encryption();
-        let unknown = |what: &str| OpError::new("not_found", format!("{what} has no encryption keys"));
+        let unknown =
+            |what: &str| OpError::new("not_found", format!("{what} has no encryption keys"));
         let request = if let Some(device) = device {
             let id = OwnedDeviceId::from(device);
             let found = encryption.get_device(user, &id).await;

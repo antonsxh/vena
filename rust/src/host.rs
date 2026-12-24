@@ -139,8 +139,9 @@ impl Engine {
             }
             // Someone holds the lock without a socket: it is starting or stopping.
             if Instant::now() > deadline {
-                return Err(OpError::new("busy", "another vena process holds this account")
-                    .hint("the data folder's path may be too long for a Unix socket (about 90 bytes)"));
+                return Err(OpError::new("busy", "another vena process holds this account").hint(
+                    "the data folder's path may be too long for a Unix socket (about 90 bytes)",
+                ));
             }
             sleep(Duration::from_millis(40)).await;
         }
@@ -177,8 +178,9 @@ impl Engine {
             }
             // The host went away without an answer. Whether it had acted is unknown.
             if !ops::repeatable(op) {
-                let error = OpError::new("uncertain", format!("the hosting process exited during `{op}`"))
-                    .hint("check whether it took effect before trying again");
+                let error =
+                    OpError::new("uncertain", format!("the hosting process exited during `{op}`"))
+                        .hint("check whether it took effect before trying again");
                 return envelope(Err(error));
             }
         }
@@ -199,7 +201,8 @@ impl Engine {
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         };
-                        if ops::visible(&request, &event) && self.events.send((*event).clone()).is_err()
+                        if ops::visible(&request, &event)
+                            && self.events.send((*event).clone()).is_err()
                         {
                             return;
                         }

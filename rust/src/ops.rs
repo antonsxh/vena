@@ -25,16 +25,14 @@ use matrix_sdk::{
         reply::{EnforceThread, Reply},
     },
     ruma::{
-        EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, UInt,
+        EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId,
+        UInt,
         api::client::{room::create_room, space::get_hierarchy},
         assign,
-        room::RoomType,
-        serde::Raw,
         events::{
             InitialStateEvent, Mentions,
             reaction::ReactionEventContent,
             receipt::{ReceiptThread, ReceiptType},
-            space::child::SpaceChildEventContent,
             relation::{Annotation, RelationType},
             room::{
                 encryption::RoomEncryptionEventContent,
@@ -43,7 +41,10 @@ use matrix_sdk::{
                     TextMessageEventContent,
                 },
             },
+            space::child::SpaceChildEventContent,
         },
+        room::RoomType,
+        serde::Raw,
     },
 };
 use serde_json::{Value, json};
@@ -64,9 +65,29 @@ const MAX_FILE: u64 = 200 * 1024 * 1024;
 pub fn repeatable(op: &str) -> bool {
     matches!(
         op,
-        "status" | "rooms" | "room" | "members" | "messages" | "event" | "inbox" | "wait" | "send"
-            | "edit" | "react" | "redact" | "send_file" | "read" | "typing" | "devices" | "threads"
-            | "pins" | "pin" | "unpin" | "profile" | "space" | "preview"
+        "status"
+            | "rooms"
+            | "room"
+            | "members"
+            | "messages"
+            | "event"
+            | "inbox"
+            | "wait"
+            | "send"
+            | "edit"
+            | "react"
+            | "redact"
+            | "send_file"
+            | "read"
+            | "typing"
+            | "devices"
+            | "threads"
+            | "pins"
+            | "pin"
+            | "unpin"
+            | "profile"
+            | "space"
+            | "preview"
     )
 }
 
@@ -103,7 +124,13 @@ impl<'a> Args<'a> {
 
     fn event(&self, key: &str) -> Result<Option<OwnedEventId>, OpError> {
         self.str(key)
-            .map(|id| OwnedEventId::try_from(id).map_err(|_| OpError::invalid(format!("`{key}`: `{id}` is not an event ID (they start with $)"))))
+            .map(|id| {
+                OwnedEventId::try_from(id).map_err(|_| {
+                    OpError::invalid(format!(
+                        "`{key}`: `{id}` is not an event ID (they start with $)"
+                    ))
+                })
+            })
             .transpose()
     }
 
@@ -128,7 +155,10 @@ impl<'a> Args<'a> {
     fn find_room(&self, session: &Session, name: &str) -> Result<Room, OpError> {
         let room = resolve(session, name)?;
         if !room_allowed(self.policy, room.room_id().as_str()) {
-            return Err(OpError::new("denied", format!("`{name}` is outside the rooms this server may use")));
+            return Err(OpError::new(
+                "denied",
+                format!("`{name}` is outside the rooms this server may use"),
+            ));
         }
         Ok(room)
     }
@@ -155,7 +185,10 @@ impl<'a> Args<'a> {
         if let Some(root) = self.policy["root"].as_str() {
             let root = Path::new(root).canonicalize().map_err(fail)?;
             if !real.starts_with(&root) {
-                return Err(OpError::new("denied", format!("{} is outside {}", real.display(), root.display())));
+                return Err(OpError::new(
+                    "denied",
+                    format!("{} is outside {}", real.display(), root.display()),
+                ));
             }
         }
         Ok(real)
@@ -197,7 +230,8 @@ fn resolve(session: &Session, name: &str) -> Result<Room, OpError> {
     let rooms = session.client.rooms();
     if let Ok(alias) = <&RoomAliasId>::try_from(name) {
         let found = rooms.into_iter().find(|r| {
-            r.canonical_alias().is_some_and(|a| a == alias) || r.alt_aliases().iter().any(|a| a == alias)
+            r.canonical_alias().is_some_and(|a| a == alias)
+                || r.alt_aliases().iter().any(|a| a == alias)
         });
         return found.ok_or_else(missing);
     }
@@ -220,7 +254,11 @@ fn resolve(session: &Session, name: &str) -> Result<Room, OpError> {
         [room] => Ok((*room).clone()),
         many => Err(OpError::new("ambiguous", format!("{} rooms are called `{name}`", many.len()))
             .hint("use the room ID")
-            .details(many.iter().map(|r| json!({ "room_id": r.room_id(), "topic": r.topic() })).collect())),
+            .details(
+                many.iter()
+                    .map(|r| json!({ "room_id": r.room_id(), "topic": r.topic() }))
+                    .collect(),
+            )),
     }
 }
 
@@ -288,7 +326,9 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
             } else {
                 room.unpin_event(&target).await?
             };
-            Ok(json!({ "room_id": room.room_id(), "event_id": target, "pinned": op == "pin", "changed": changed }))
+            Ok(
+                json!({ "room_id": room.room_id(), "event_id": target, "pinned": op == "pin", "changed": changed }),
+            )
         }
         "threads" => threads(s, &args).await,
         "devices" => devices(s, &args).await,
@@ -321,7 +361,9 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
         "space_remove" => {
             let (parent, child) = (args.find_room(s, args.need("space")?)?, args.room(s)?);
             // A child without servers to reach it through is no child.
-            parent.send_state_event_raw("m.space.child", child.room_id().as_str(), json!({})).await?;
+            parent
+                .send_state_event_raw("m.space.child", child.room_id().as_str(), json!({}))
+                .await?;
             Ok(json!({ "space_id": parent.room_id(), "room_id": child.room_id(), "added": false }))
         }
         "preview" => preview(s, &args).await,
@@ -353,7 +395,10 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
                     .hint("use it with `recover`"));
             }
             let key = recovery.enable().wait_for_backups_to_upload().await.map_err(|e| {
-                OpError::new("server", format!("no recovery key was created: {}", crate::error::chain(&e)))
+                OpError::new(
+                    "server",
+                    format!("no recovery key was created: {}", crate::error::chain(&e)),
+                )
             })?;
             Ok(json!({ "recovery_key": key }))
         }
@@ -391,8 +436,11 @@ async fn status(host: &Arc<Host>) -> OpResult {
 async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
     let _one = host.auth.lock().await;
     if let Some(session) = host.session.read().await.as_ref() {
-        return Err(OpError::new("already_logged_in", format!("already logged in as {}", session.me))
-            .hint("`vena logout` first, or use another --home"));
+        return Err(OpError::new(
+            "already_logged_in",
+            format!("already logged in as {}", session.me),
+        )
+        .hint("`vena logout` first, or use another --home"));
     }
     let credentials = if args.flag("sso") {
         Credentials::Sso
@@ -414,7 +462,8 @@ async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
     };
     let device = args.str("device_name").unwrap_or("vena");
     let session =
-        Session::login(&host.data_dir, &homeserver, credentials, device, host.events.clone()).await?;
+        Session::login(&host.data_dir, &homeserver, credentials, device, host.events.clone())
+            .await?;
     *host.session.write().await = Some(session);
     status(host).await
 }
@@ -459,13 +508,15 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
             continue;
         }
         let mut summary = summary(s, &room).await;
-        summary["spaces"] = json!(parents.get(room.room_id().as_str()).cloned().unwrap_or_default());
+        summary["spaces"] =
+            json!(parents.get(room.room_id().as_str()).cloned().unwrap_or_default());
         let unread = summary["unread"] != json!(0) || room.state() == RoomState::Invited;
         let named = |key: &str, text: &str| {
             summary[key].as_str().is_some_and(|value| value.to_lowercase().contains(text))
         };
-        let matches =
-            filter.as_ref().is_none_or(|f| named("name", f) || named("alias", f) || named("topic", f));
+        let matches = filter
+            .as_ref()
+            .is_none_or(|f| named("name", f) || named("alias", f) || named("topic", f));
         if matches && (unread || !args.flag("unread")) {
             found.push(summary);
         }
@@ -473,7 +524,12 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
     let key = |room: &Value| {
         let number = |key: &str| room[key].as_u64().unwrap_or(0);
         let name = room["name"].as_str().unwrap_or("").to_lowercase();
-        (room["state"] != "invited", number("unread") == 0, std::cmp::Reverse(number("last_active")), name)
+        (
+            room["state"] != "invited",
+            number("unread") == 0,
+            std::cmp::Reverse(number("last_active")),
+            name,
+        )
     };
     found.sort_by_key(key);
     let total = found.len();
@@ -562,7 +618,8 @@ async fn unreact(s: &Session, args: &Args<'_>) -> OpResult {
     let page = room.relations(target.clone(), options).await?;
     let mut removed = Vec::new();
     for event in page.chunk.iter().filter_map(raw) {
-        let Some(Item::Reaction { sender, key, event_id, .. }) = timeline::classify(&event, &s.me) else {
+        let Some(Item::Reaction { sender, key, event_id, .. }) = timeline::classify(&event, &s.me)
+        else {
             continue;
         };
         if sender != s.me || args.str("key").is_some_and(|wanted| wanted != key) {
@@ -584,7 +641,8 @@ async fn devices(s: &Session, args: &Args<'_>) -> OpResult {
     let target = user(args.str("user").unwrap_or(&s.me))?;
     let own = target.as_str() == s.me;
     let encryption = s.client.encryption();
-    let verified = encryption.request_user_identity(&target).await?.is_some_and(|i| i.is_verified());
+    let verified =
+        encryption.request_user_identity(&target).await?.is_some_and(|i| i.is_verified());
     let keys = encryption.get_user_devices(&target).await?;
     let mut out = Vec::new();
     if own {
@@ -614,7 +672,9 @@ async fn profile(s: &Session, args: &Args<'_>) -> OpResult {
     let target = user(args.str("user").unwrap_or(&s.me))?;
     let profile = s.client.account().fetch_user_profile_of(&target).await?;
     let field = |name: &str| profile.get(name).cloned();
-    Ok(json!({ "user_id": target, "name": field("displayname"), "avatar_url": field("avatar_url") }))
+    Ok(
+        json!({ "user_id": target, "name": field("displayname"), "avatar_url": field("avatar_url") }),
+    )
 }
 
 /// An image as rows of RGB pixels, small enough to draw in a terminal.
@@ -686,7 +746,8 @@ async fn members(s: &Session, args: &Args<'_>) -> OpResult {
             })
         })
         .filter(|m| {
-            let has = |key: &str, f: &str| m[key].as_str().is_some_and(|v| v.to_lowercase().contains(f));
+            let has =
+                |key: &str, f: &str| m[key].as_str().is_some_and(|v| v.to_lowercase().contains(f));
             filter.as_ref().is_none_or(|f| has("user_id", f) || has("name", f))
         })
         .collect();
@@ -714,7 +775,8 @@ async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
             let found = match fetched.get(key) {
                 Some(found) => *found,
                 None => {
-                    let found = backups.download_room_key(room.room_id(), key).await.unwrap_or(false);
+                    let found =
+                        backups.download_room_key(room.room_id(), key).await.unwrap_or(false);
                     fetched.insert(key.to_owned(), found);
                     found
                 }
@@ -807,8 +869,11 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
     let mut out = Vec::new();
     for room in s.client.joined_rooms() {
         let counts = room.unread_notification_counts();
-        let wanted = if args.flag("mentions") { counts.highlight_count } else { counts.notification_count };
-        if !room_allowed(args.policy, room.room_id().as_str()) || (wanted == 0 && !room.is_marked_unread()) {
+        let wanted =
+            if args.flag("mentions") { counts.highlight_count } else { counts.notification_count };
+        if !room_allowed(args.policy, room.room_id().as_str())
+            || (wanted == 0 && !room.is_marked_unread())
+        {
             continue;
         }
         let mut read = Vec::new();
@@ -817,9 +882,9 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
             read.extend(receipt.map(|(id, _)| id.to_string()));
         }
         let (mut messages, _) = history(&room, &s.me, per_room, None).await?;
-        let last_read = messages
-            .iter()
-            .rposition(|m| m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str()));
+        let last_read = messages.iter().rposition(|m| {
+            m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
+        });
         let complete = last_read.is_some();
         if let Some(at) = last_read {
             messages.drain(..=at);
@@ -860,12 +925,17 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
         let room = room.ok_or_else(|| OpError::invalid("`after` needs `room`"))?;
         let (messages, _) = history(&room, &s.me, MAX_LIMIT, None).await?;
         let Some(at) = messages.iter().position(|m| m["event_id"] == after.as_str()) else {
-            return Err(OpError::new("not_found", format!("`{after}` is not among the last {MAX_LIMIT} messages"))
-                .hint("read `messages` and pass the newest event ID"));
+            return Err(OpError::new(
+                "not_found",
+                format!("`{after}` is not among the last {MAX_LIMIT} messages"),
+            )
+            .hint("read `messages` and pass the newest event ID"));
         };
         let room_id = room.room_id().as_str();
         if let Some(found) = messages[at + 1..].iter().find(|m| want.matches(room_id, m)) {
-            return Ok(json!({ "room_id": room_id, "room_name": room_name(&room).await, "message": found }));
+            return Ok(
+                json!({ "room_id": room_id, "room_name": room_name(&room).await, "message": found }),
+            );
         }
     }
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -882,7 +952,10 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
                 return Err(OpError::closing());
             }
             Err(_) => {
-                return Err(OpError::new("timeout", format!("no matching message within {seconds} s")));
+                return Err(OpError::new(
+                    "timeout",
+                    format!("no matching message within {seconds} s"),
+                ));
             }
         };
         let room_id = event["room_id"].as_str().unwrap_or_default();
@@ -904,7 +977,9 @@ fn text_content(args: &Args<'_>, body: &str) -> Result<RoomMessageEventContent, 
         ("markdown", true) => RoomMessageEventContent::notice_markdown(body),
         ("plain", false) => RoomMessageEventContent::text_plain(body),
         ("plain", true) => RoomMessageEventContent::notice_plain(body),
-        (other, _) => return Err(OpError::invalid(format!("`format` is markdown or plain, not `{other}`"))),
+        (other, _) => {
+            return Err(OpError::invalid(format!("`format` is markdown or plain, not `{other}`")));
+        }
     })
 }
 
@@ -979,7 +1054,10 @@ async fn send_file(s: &Session, args: &Args<'_>) -> OpResult {
     let path = args.path(args.need("path")?, true)?;
     let size = std::fs::metadata(&path)?;
     if !size.is_file() || size.len() > MAX_FILE {
-        return Err(OpError::invalid(format!("{} is not a file of at most 200 MiB", path.display())));
+        return Err(OpError::invalid(format!(
+            "{} is not a file of at most 200 MiB",
+            path.display()
+        )));
     }
     let data = tokio::fs::read(&path).await?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1100,7 +1178,8 @@ async fn create(s: &Session, args: &Args<'_>) -> OpResult {
     args.unrestricted()?;
     let invite = args.users("invite")?;
     let direct = args.flag("direct");
-    if direct && let [target] = invite.as_slice()
+    if direct
+        && let [target] = invite.as_slice()
         && let Some(room) = s.client.get_dm_room(target)
     {
         return Ok(json!({ "room": summary(s, &room).await, "existing": true }));
@@ -1120,7 +1199,8 @@ async fn create(s: &Session, args: &Args<'_>) -> OpResult {
         }),
     });
     if is_space {
-        let content = assign!(create_room::v3::CreationContent::new(), { room_type: Some(RoomType::Space) });
+        let content =
+            assign!(create_room::v3::CreationContent::new(), { room_type: Some(RoomType::Space) });
         request.creation_content = Raw::new(&content).ok();
     }
     if encrypted {
@@ -1129,7 +1209,9 @@ async fn create(s: &Session, args: &Args<'_>) -> OpResult {
     }
     let room = s.client.create_room(request).await?;
     // The state of the new room arrives with the next sync; answer with what is known already.
-    Ok(json!({ "room_id": room.room_id(), "encrypted": encrypted, "direct": direct, "space": is_space, "existing": false }))
+    Ok(
+        json!({ "room_id": room.room_id(), "encrypted": encrypted, "direct": direct, "space": is_space, "existing": false }),
+    )
 }
 
 async fn join(s: &Session, args: &Args<'_>) -> OpResult {
