@@ -4001,6 +4001,7 @@ dependencies = [
  "futures-util",
  "image",
  "matrix-sdk",
+ "matrix-sdk-base",
  "mime_guess",
  "qrcode",
  "rqrr",

@@ -65,7 +65,7 @@ vena recover                  # asks for your recovery key: unlocks old encrypte
 vena tui
 ```
 
-On a new account without a recovery key, `create-recovery` makes one and prints it once. Keep it: without it, a new device cannot read old encrypted messages.
+On a new account without a recovery key, `create-recovery` makes one and prints it once. Keep it: without it, a new device can neither read old encrypted messages nor send new ones ([why](#who-can-read-and-who-wrote-it)).
 
 Other ways in, for servers that keep passwords to themselves:
 
@@ -103,8 +103,9 @@ claude mcp add matrix -- vena mcp
 | `--read-only` | Offers only tools that change nothing |
 | `--room ROOM` | Allows only this room; repeatable |
 | `--files FOLDER` | Offers `send_file`, `download` and `set_avatar`, inside this folder only |
+| `--verified-only` | Leaves out every message whose sender is not proven, and says how many in `left_out`. That includes everything in rooms without encryption, and reactions, which Matrix never encrypts |
 
-Logging in, logging out, recovery keys and verification are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
+Logging in, logging out, recovery keys, verification and the choice of who gets keys are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
 
 ## In the terminal
 
@@ -144,6 +145,31 @@ vena sign-out --device ABCDEFGHIJ
 
 It works in the TUI as well, with `/verify`. Agents cannot do it: whoever says the emoji match vouches for it.
 
+## Who can read, and who wrote it
+
+Vena shares message keys only with devices that their owner has verified (cross-signing, [MSC4153](https://github.com/matrix-org/matrix-spec-proposals/pull/4153)). So a fresh login has to be verified before it can send encrypted messages; until then sending fails with `device_not_verified`:
+
+- `vena recover` with the recovery key, or `vena verify` with another device of yours.
+- The very first device of an account is verified from the start.
+- With neither key nor device, `vena create-recovery --reset` starts a new identity. Others see that yours changed, and old encrypted messages stay locked.
+- `vena key-sharing all` sends regardless and shares keys with every device, also ones nobody vouches for. `vena key-sharing signed` goes back.
+
+A message in an encrypted room that cannot be traced to a verified device of its sender is shown, but marked: in the TUI and in `--human` output with a warning before the text, in JSON with
+
+```json
+"unverified": { "code": "unsigned_device", "warning": "Sent from a device that its owner has not verified. Someone else may be writing." }
+```
+
+| `code` | |
+|---|---|
+| `unsigned_device`, `unknown_device` | The device is not verified by its owner, or not known (any more) |
+| `identity_changed` | The sender has another encryption identity than before. After checking with them, `vena trust @user:server` accepts it |
+| `not_encrypted` | It came without encryption, so the server could have written it |
+| `wrong_sender` | The device belongs to somebody else |
+| `unproven` | Its key came from the key backup or was passed on. Usual for old messages after `recover`, and only a small mark in the TUI |
+
+An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven`, true or false, on each of them.
+
 ## Several at once
 
 The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder; when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
@@ -158,6 +184,7 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), readab
 | `src/main.blood`, `src/mcp.blood`, `src/tui.blood` | The three ways in |
 | `src/bridge.blood`, `rust/src/lib.rs` | The two sides of the C interface: JSON in, JSON out |
 | `rust/src/ops.rs`, `rust/src/verify.rs` | What each operation does |
+| `rust/src/trust.rs` | Who wrote a message, and how sure that is |
 | `rust/src/host.rs` | Sharing one account between processes |
 
 ## Tests

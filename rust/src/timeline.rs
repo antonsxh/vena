@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::trust::{self, EDIT_MARK, MARK, OPEN_ROOM, WITHHELD};
+
 /// The poll field of an event, under its stable or its older name.
 fn poll<'a>(content: &'a Value, part: &str) -> Option<&'a Value> {
     content
@@ -86,6 +88,11 @@ pub fn tally(start: &Value, related: &[Value], me: &str) -> Option<Value> {
     out["question"] = json!(question);
     out["voters"] = json!(votes.values().filter(|(_, chosen)| !chosen.is_empty()).count());
     out["ended"] = json!(end.is_some());
+    // Votes are only as good as the devices they came from.
+    let doubtful = related.iter().filter(|e| mark(e, MARK).is_some()).count();
+    if doubtful > 0 {
+        out["unverified_votes"] = json!(doubtful);
+    }
     Some(out)
 }
 
@@ -98,6 +105,8 @@ pub enum Item {
         sender: String,
         body: String,
         event_id: String,
+        /// Why its sender is in doubt.
+        doubt: Option<Value>,
     },
     Reaction {
         target: String,
@@ -114,6 +123,11 @@ pub enum Item {
         target: String,
         sender: String,
     },
+}
+
+/// Why the sender of an event is in doubt, where that is worth telling.
+fn mark(event: &Value, key: &str) -> Option<Value> {
+    text(event, &format!("/{key}")).filter(|code| *code != OPEN_ROOM).map(trust::describe)
 }
 
 fn text<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
@@ -180,6 +194,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
             sender: sender.into(),
             body: body.into(),
             event_id: event_id.into(),
+            doubt: mark(event, MARK),
         });
     }
 
@@ -208,6 +223,12 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     let body = if reply_to.is_some() { strip_reply_fallback(body) } else { body };
     out.insert("type".into(), json!(label));
     out.insert("body".into(), json!(body));
+    if let Some(doubt) = mark(event, MARK) {
+        out.insert("unverified".into(), doubt);
+    }
+    if let Some(reason) = event.get(WITHHELD) {
+        out.insert("withheld".into(), reason.clone());
+    }
     if let Some((_, answers)) = &asked {
         out.insert("poll".into(), answers.clone());
     }
@@ -246,6 +267,9 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     {
         out.insert("body".into(), json!(body));
         out.insert("edited".into(), json!(true));
+        if let Some(doubt) = mark(event, EDIT_MARK) {
+            out.entry("unverified").or_insert(doubt);
+        }
     }
     Some(Item::Message(Value::Object(out)))
 }
@@ -266,11 +290,17 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
     for item in items {
         match item {
-            Item::Edit { target, sender, body, .. } => {
+            Item::Edit { target, sender, body, doubt, .. } => {
                 let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
                 if let Some(message) = found.filter(|m| m["sender"] == sender.as_str()) {
                     message["body"] = json!(body);
                     message["edited"] = json!(true);
+                    // The text shown is the edit's, and so is the doubt.
+                    if let Some(doubt) = doubt
+                        && message.get("unverified").is_none()
+                    {
+                        message["unverified"] = doubt;
+                    }
                 }
             }
             Item::Reaction { target, key, sender, .. } => {
@@ -295,9 +325,16 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
 pub fn live(item: Item, room_id: &str, room_name: &str) -> Value {
     let mut out = match item {
         Item::Message(message) => json!({ "type": "message", "message": message }),
-        Item::Edit { target, sender, body, event_id } => json!({
-            "type": "edit", "target": target, "sender": sender, "body": body, "event_id": event_id
-        }),
+        Item::Edit { target, sender, body, event_id, doubt } => {
+            let mut edit = json!({
+                "type": "edit", "target": target, "sender": sender, "body": body,
+                "event_id": event_id,
+            });
+            if let Some(doubt) = doubt {
+                edit["unverified"] = doubt;
+            }
+            edit
+        }
         Item::Reaction { target, sender, key, event_id } => json!({
             "type": "reaction", "target": target, "sender": sender, "key": key, "event_id": event_id
         }),
@@ -535,6 +572,43 @@ mod tests {
         let got = fold(&[image, related("$2", "@a:hs", "m.room.encrypted", json!({}))], ME);
         assert_eq!(got[0]["media"], json!({"filename": "a.png", "mime": "image/png", "size": 3}));
         assert_eq!(got[1]["type"], "undecryptable");
+    }
+
+    #[test]
+    fn doubts_about_the_sender_follow_the_text_that_is_shown() {
+        let mut doubtful = message("$1", "@a:hs", "pay me");
+        doubtful[MARK] = json!("unsigned_device");
+        let got = &fold(&[doubtful], ME)[0];
+        assert_eq!(got["unverified"]["code"], "unsigned_device");
+        assert!(got["unverified"]["warning"].as_str().unwrap().contains("not verified"));
+
+        // An honest message with a doubtful edit is doubtful.
+        let mut forged = edit("$2", "@a:hs", "$1", "new");
+        forged[MARK] = json!("not_encrypted");
+        let got = &fold(&[message("$1", "@a:hs", "old"), forged], ME)[0];
+        assert_eq!(
+            (&got["body"], &got["unverified"]["code"]),
+            (&json!("new"), &json!("not_encrypted"))
+        );
+
+        let mut bundled = message("$1", "@a:hs", "old");
+        bundled["unsigned"] = json!({"m.relations": {"m.replace": {
+            "sender": "@a:hs", "content": {"m.new_content": {"body": "new"}}}}});
+        bundled[EDIT_MARK] = json!("not_encrypted");
+        assert_eq!(fold(&[bundled], ME)[0]["unverified"]["code"], "not_encrypted");
+
+        // Where nothing is encrypted, a warning on every message would say nothing.
+        let mut open = message("$1", "@a:hs", "hi");
+        open[MARK] = json!(OPEN_ROOM);
+        assert_eq!(fold(&[open], ME)[0].get("unverified"), None);
+    }
+
+    #[test]
+    fn doubtful_votes_are_counted_apart() {
+        let mut odd = vote("@b:hs", 2, &["x"]);
+        odd[MARK] = json!("not_encrypted");
+        let got = tally(&ask("disclosed", 1), &[odd, vote(ME, 3, &["x"])], ME).unwrap();
+        assert_eq!(got["unverified_votes"], 1);
     }
 
     #[test]

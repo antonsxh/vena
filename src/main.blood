@@ -47,7 +47,7 @@ pub fn exit_code(code: str) -> u8 {
     if code == "invalid_args" || code == "ambiguous" { return 2 }
     if code == "not_logged_in" || code == "already_logged_in" { return 3 }
     if code == "not_found" { return 4 }
-    if code == "forbidden" || code == "denied" { return 5 }
+    if one_of(code, ["forbidden", "denied", "device_not_verified", "identity_changed", "password_required"]) { return 5 }
     if code == "network" || code == "rate_limited" || code == "busy" || code == "server" { return 6 }
     if code == "timeout" { return 7 }
     1
@@ -102,6 +102,7 @@ MCP options:
   --read-only       offer only tools that change nothing
   --room ROOM       allow only this room (repeatable)
   --files FOLDER    offer send_file and download, inside this folder
+  --verified-only   leave out messages whose sender is not proven
 
 TUI options:
   --no-images       do not load pictures
@@ -209,6 +210,10 @@ priv fn run_op(op: Op, argv: Vec<str>, json: bool) -> u8 needs { Bridge, std.sys
         args = with_field(args, "key", secret("VENA_RECOVERY_KEY", "Recovery key: ")?)
     }
     let reply = call(op.name, args, Policy {})
+    if op.name == "create_recovery" && reply.code() == "password_required" {
+        // Few servers ask, and accounts that log in through a browser have none.
+        reply = call(op.name, with_field(args, "password", secret("VENA_PASSWORD", "Password: ")?), Policy {})
+    }
     Bridge.close()
     if !reply.ok { return complain(reply, json) }
     if json { say("${reply.data}\n") } else { say(describe(op.name, reply.data, now())) }

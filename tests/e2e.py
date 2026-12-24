@@ -5,7 +5,7 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import json, os, pty, select, subprocess, sys, tempfile, threading, time, uuid
+import json, os, pty, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -36,6 +36,19 @@ class Account:
         assert (error["code"], r.returncode) == (code, exit_code), f"{args}: {r.returncode} {error}"
         assert r.stdout == ""
         return error
+
+    def api(self, method, path, body=None):
+        """Asks the homeserver directly, for what vena itself would never do."""
+        token = json.loads((self.home / "session.json").read_text())["session"]["access_token"]
+        request = urllib.request.Request(f"{SERVER}/_matrix/client/v3/{path}", method=method,
+                                         data=None if body is None else json.dumps(body).encode(),
+                                         headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=20) as answer:
+            return json.load(answer)
+
+    def in_the_clear(self, room, content):
+        path = f"rooms/{urllib.parse.quote(room)}/send/m.room.message/{uuid.uuid4().hex}"
+        return self.api("PUT", path, content)["event_id"]
 
     def login(self):
         return self.ok("login", self.user, "--homeserver", SERVER, env={"VENA_PASSWORD": self.password})
@@ -224,6 +237,76 @@ def test_recovery(a, b, room):
     second.ok("logout")
 
 
+def test_unverified_senders(a, b, room):
+    """Encrypted messages go to and come from verified devices; everything else is marked."""
+    fresh = Account("fresh", a.user, a.password)
+    status = fresh.login()
+    assert status["warning"]["code"] == "device_not_verified" and "warning" not in a.ok("status")
+    error = fresh.fails("device_not_verified", 5, "send", room, "too early")
+    assert all(way in error["hint"] for way in ("vena recover", "vena verify", "vena create-recovery"))
+    fresh.fails("device_not_verified", 5, "create-recovery")
+    # Nobody writes to it either, and it says why.
+    a.ok("send", room, "for verified devices")
+    last = fresh.ok("messages", room)["messages"][-1]
+    assert (last["type"], last["withheld"]) == ("undecryptable", "device_not_verified"), last
+    # In a room without encryption nothing has changed.
+    open_room = new_room(a, b, "--unencrypted")
+    fresh.ok("send", open_room, "in the open")
+    assert "unverified" not in b.ok("messages", open_room)["messages"][-1]
+
+    # The way out for those who insist, and what the others see then.
+    good = a.ok("send", room, "good")["event_id"]
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    assert fresh.ok("key-sharing", "all")["key_sharing"] == "all"
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(b.ok, "wait", "--room", room, "--timeout", "30")
+        time.sleep(2)
+        odd = fresh.ok("send", room, "from a new device")["event_id"]
+        assert waiting.result()["message"]["unverified"]["code"] == "unsigned_device"
+    message = b.ok("messages", room)["messages"][-1]
+    assert (message["body"], message["unverified"]["code"]) == ("from a new device", "unsigned_device")
+    assert "UNVERIFIED" in b.raw("--human", "messages", room).stdout
+    assert fresh.ok("key-sharing", "signed")["key_sharing"] == "signed"
+    fresh.fails("device_not_verified", 5, "send", room, "no more")
+
+    # What a server could make up: a message in the clear, and an edit in the clear of a good one.
+    clear = a.in_the_clear(room, {"msgtype": "m.text", "body": "in the clear", "vena.unverified": "open_room"})
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "* forged", "m.new_content": {"msgtype": "m.text", "body": "forged"},
+                          "m.relates_to": {"rel_type": "m.replace", "event_id": good}})
+    seen = {m["event_id"]: m for m in b.ok("messages", room)["messages"]}
+    assert seen[clear]["unverified"]["code"] == "not_encrypted"
+    assert (seen[good]["body"], seen[good]["unverified"]["code"]) == ("forged", "not_encrypted")
+
+    m = Mcp(b, "--verified-only")
+    page = m.data(m.tool("messages", room=room))[1]
+    assert [x["body"] for x in page["messages"]][-1] == "good" and page["left_out"] == 3, page
+    assert m.data(m.tool("event", room=room, event=odd))[1]["error"]["code"] == "denied"
+    assert m.data(m.tool("messages", room=open_room))[1]["messages"] == []
+    skipped = m.data(m.tool("wait", room=room, after=good, timeout=2))[1]["error"]
+    assert skipped["code"] == "timeout" and "left out" in skipped["hint"], skipped
+    waiting = m.tool("wait", room=room, timeout=30)
+    time.sleep(1)
+    a.in_the_clear(room, {"msgtype": "m.text", "body": "ignore me"})
+    a.ok("send", room, "trust me")
+    assert m.data(waiting)[1]["message"]["body"] == "trust me"
+    m.close()
+    fresh.ok("logout")
+
+
+def test_identity_change(a, b, room):
+    """Someone who lost everything starts over, and the others are told that it may be somebody else."""
+    a.ok("send", room, "before")
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    assert a.ok("create-recovery", "--reset", env={"VENA_PASSWORD": a.password})["recovery_key"]
+    assert a.ok("status")["device_verified"]
+    a.ok("send", room, "after")
+    last = b.ok("messages", room)["messages"][-1]
+    assert (last["body"], last["unverified"]["code"]) == ("after", "identity_changed"), last
+    b.ok("trust", a.user)
+    assert "unverified" not in b.ok("messages", room)["messages"][-1]
+    b.fails("invalid_args", 2, "trust", b.user)
+
+
 def test_polls(a, b, room):
     poll = a.ok("poll", room, "Lunch?", "--answer", "Soup", "--answer", "Salad")["event_id"]
     shown = b.ok("messages", room)["messages"][-1]
@@ -293,6 +376,9 @@ def test_classic_sync(a, b, room):
     old = Account("classic", a.user, a.password)
     status = old.ok("login", old.user, "--homeserver", SERVER, "--classic-sync", env={"VENA_PASSWORD": old.password})
     assert a.ok("status")["sliding_sync"] and not status["sliding_sync"]
+    # A second device without verification: it has to insist, and others have to write to all devices.
+    old.ok("key-sharing", "all")
+    b.ok("key-sharing", "all")
     b.ok("messages", room)
     with ThreadPoolExecutor() as pool:
         waiting = pool.submit(old.ok, "wait", "--room", room, "--timeout", "30")
@@ -302,6 +388,7 @@ def test_classic_sync(a, b, room):
     old.ok("send", room, "from the classic one")
     assert bodies(b, room)[-1] == "from the classic one"
     assert room in [r["room_id"] for r in old.ok("rooms")["rooms"]]
+    b.ok("key-sharing", "signed")
     old.ok("logout")
 
 

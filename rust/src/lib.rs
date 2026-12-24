@@ -9,6 +9,7 @@ mod ops;
 mod picture;
 mod session;
 mod timeline;
+mod trust;
 mod verify;
 
 use std::{

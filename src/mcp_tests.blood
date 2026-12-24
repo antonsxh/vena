@@ -43,7 +43,7 @@ test "bad arguments come back as a result the model can read" {
 
 test "logging in and files are not offered unasked" {
     let tools = anyone().tools()
-    for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "send_file", "download", "set_avatar"] {
+    for hidden in ["login", "logout", "recover", "create_recovery", "sign_out", "key_sharing", "trust", "send_file", "download", "set_avatar"] {
         assert !tools.contains("{\"name\":\"$hidden\"")
         assert answer(anyone(), call_line(hidden, "{}")).contains("no tool")
     }
@@ -56,6 +56,11 @@ test "read-only offers nothing that changes anything" {
     for op in ops() { assert !o.has(op) || op.effect == .Read }
     assert o.tools().contains("{\"name\":\"inbox\"")
     assert answer(o, call_line("send", "{\"room\":\"r\",\"body\":\"b\"}")).contains("no tool")
+}
+
+test "leaving out unverified senders is a rule for every call" {
+    assert Policy { verified: true }.json() == "{\"verified\":true}"
+    assert INSTRUCTIONS.contains("unverified")
 }
 
 test "a room limit travels with every call and removes the ways around it" {

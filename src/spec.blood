@@ -410,7 +410,23 @@ pub fn ops() -> Vec<Op> {
             help: "Create the account's recovery key and back up the message keys, for accounts that have none. The key is shown only this once."
             effect: .Write
             tool: false
-            params: []
+            params: [opt("reset", .Flag, "Start over with a new identity, when the old key and every other device are lost. Others see that your identity changed, and old encrypted messages stay locked")]
+        },
+        Op {
+            name: "key_sharing"
+            help: "Choose which devices can read what you send: `signed` (the default) means devices their owner has verified, `all` means every device, also ones nobody vouches for. With `all`, a device of yours that is not verified can send too."
+            effect: .Write
+            tool: false
+            idempotent: true
+            params: [Param { name: "with", kind: .Text, help: "Which devices", required: true, positional: true, choices: ["signed", "all"] }]
+        },
+        Op {
+            name: "trust"
+            help: "Accept that someone's encryption identity has changed. Check with them first, over another channel."
+            effect: .Write
+            tool: false
+            idempotent: true
+            params: [arg("user", "User ID, like @name:server")]
         },
         Op {
             name: "logout"

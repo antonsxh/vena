@@ -17,6 +17,8 @@ pub struct Policy {
     pub rooms: Vec<str> = []
     /// The only folder files may be read from or written to. Empty allows any.
     pub root: str = ""
+    /// Only messages whose sender is proven.
+    pub verified: bool = false
 }
 
 pub fn Policy.json(p: Policy) -> str {
@@ -26,6 +28,7 @@ pub fn Policy.json(p: Policy) -> str {
         parts.push("\"rooms\":[${std.text.join(quoted, ",")}]")
     }
     if !p.root.is_empty() { parts.push("\"root\":${quote(p.root)}") }
+    if p.verified { parts.push("\"verified\":true") }
     "{${std.text.join(parts, ",")}}"
 }
 

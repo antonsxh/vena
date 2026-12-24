@@ -67,7 +67,7 @@ test "global options are taken out wherever they stand" {
 
 test "exit codes separate what a script can do about it" {
     assert exit_code("invalid_args") == 2 && exit_code("not_logged_in") == 3
-    assert exit_code("not_found") == 4 && exit_code("denied") == 5
+    assert exit_code("not_found") == 4 && exit_code("denied") == 5 && exit_code("device_not_verified") == 5
     assert exit_code("network") == 6 && exit_code("timeout") == 7 && exit_code("internal") == 1
 }
 
@@ -86,6 +86,16 @@ test "dates are shown only for other days" {
 test "escape sequences in messages do not reach the terminal" {
     let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"\u001b]0;owned\u0007x","event_id":"$e"}"#), Now { ms: 0, zone_s: 0 })
     assert !line.contains("\u{1b}") && !line.contains("\u{7}")
+}
+
+test "a doubtful sender is announced before the text, and one marked for agents only in the JSON" {
+    let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"hi","event_id":"$e","unverified":{"code":"unsigned_device","warning":"Careful."}}"#), Now { ms: 0, zone_s: 0 })
+    assert line.contains("UNVERIFIED: Careful.\n    hi")
+}
+
+test "status leads with what is wrong" {
+    let text = describe("status", r#"{"user_id":"@a:hs","warning":{"code":"device_not_verified","message":"not verified","hint":"do this"}}"#, Now { ms: 0, zone_s: 0 })
+    assert text.starts_with("WARNING: not verified.\n  do this\n") && !text.contains("{")
 }
 
 test "a list can be required" {

@@ -32,7 +32,10 @@ pub fn now() -> Now needs { std.sys.Clock } {
 /// What a message says, with files and unreadable messages described.
 pub fn body_of(m: std.json.Cursor) -> str {
     let kind = text_at(m, "type")
-    if kind == "undecryptable" { return "[cannot be decrypted yet]" }
+    if kind == "undecryptable" {
+        if text_at(m, "withheld") == "device_not_verified" { return "[not readable here: the sender writes only to verified devices. See vena recover and vena verify]" }
+        return "[cannot be decrypted yet]"
+    }
     let body = text_at(m, "body")
     let media = m.get_field("media") ?? .None
     if media is .Some(file) {
@@ -42,6 +45,18 @@ pub fn body_of(m: std.json.Cursor) -> str {
     let poll = m.get_field("poll") ?? .None
     if poll is .Some(p) { return poll_text(body, p) }
     if kind == "emote" { "* $body" } else { body }
+}
+
+/// Why the sender of a message is in doubt, or nothing.
+pub fn doubt_of(m: std.json.Cursor) -> str {
+    let doubt = m.get_field("unverified") ?? .None
+    if doubt is .Some(d) { text_at(d, "warning") } else { "" }
+}
+
+/// The stable word for that doubt, or nothing.
+pub fn doubt_code(m: std.json.Cursor) -> str {
+    let doubt = m.get_field("unverified") ?? .None
+    if doubt is .Some(d) { text_at(d, "code") } else { "" }
 }
 
 /// A poll in lines: the question, then each answer with its number and votes.
@@ -72,7 +87,10 @@ pub fn message_line(m: std.json.Cursor, n: Now) -> str {
         }
     }
     let head = "${when(number_at(m, "ts"), n.ms, n.zone_s)}  ${text_at(m, "sender")}"
-    safe("$head  ${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
+    // Before the text, so that nobody reads one without the other.
+    let doubt = doubt_of(m)
+    let warning = if doubt.is_empty() { "" } else { "UNVERIFIED: $doubt\n    " }
+    safe("$head  $warning${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
 }
 
 pub fn room_line(r: std.json.Cursor) -> str {
@@ -146,11 +164,15 @@ pub fn describe(op: str, data: str, n: Now) -> str {
         }
         return out
     }
+    if op == "status" {
+        let warning = c.get_field("warning") ?? .None
+        if warning is .Some(w) { out.push("WARNING: ${one_line(text_at(w, "message"))}.\n  ${one_line(text_at(w, "hint"))}\n") }
+    }
     // Everything else is a small record: one field a line.
     let fields = c
     while (fields.next_field() ?? .None) is .Some(f) {
         let kind = f.value.kind() ?? .Null
-        if kind == .Null { continue }
+        if kind == .Null || (op == "status" && (f.key_str() ?? "") == "warning") { continue }
         let raw = raw_text(f.value)
         let shown = if kind == .Str { f.value.as_str() ?? raw } else { raw }
         out.push(one_line("${f.key_str() ?? "?"}: $shown"))

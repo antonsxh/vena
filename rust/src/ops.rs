@@ -17,7 +17,7 @@ use matrix_sdk::{
         AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
     },
     deserialized_responses::{RawSyncOrStrippedState, TimelineEvent},
-    encryption::recovery::RecoveryState,
+    encryption::{CrossSigningResetAuthType, recovery::RecoveryState},
     media::{MediaFormat, MediaRequestParameters},
     room::{
         IncludeRelations, ListThreadsOptions, MessagesOptions, Receipts, RelationsOptions,
@@ -56,6 +56,7 @@ use crate::{
     host::Host,
     session::{Credentials, Session, room_name},
     timeline::{self, Item, Want},
+    trust,
 };
 
 const MAX_LIMIT: u64 = 200;
@@ -216,6 +217,9 @@ fn room_allowed(policy: &Value, room_id: &str) -> bool {
 
 /// Whether a live event may reach the caller that asked for `request`.
 pub fn visible(request: &Value, event: &Value) -> bool {
+    if trust::strict(&request["policy"]) && event["proven"] == json!(false) {
+        return false;
+    }
     match event["room_id"].as_str() {
         Some(room_id) => {
             room_allowed(&request["policy"], room_id)
@@ -343,6 +347,11 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
             )
         }
         "threads" => threads(s, &args).await,
+        "key_sharing" => {
+            drop(session);
+            key_sharing(host, &args).await
+        }
+        "trust" => accept_identity(s, &args).await,
         "devices" => devices(s, &args).await,
         "profile" => profile(s, &args).await,
         "set_profile" => {
@@ -391,13 +400,15 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
         "poll_results" => {
             let room = args.room(s)?;
             let id = args.need_event("event")?;
-            let poll = results(&room, &fetch(&room, &id).await?, &s.me).await?;
+            let start = fetch(&room, &id, args.policy).await?;
+            let poll = results(&room, &start, &s.me, args.policy).await?;
             Ok(json!({ "room_id": room.room_id(), "event_id": id, "poll": poll }))
         }
         "vote" => vote(s, &args).await,
         "end_poll" => {
             let (room, id) = (args.room(s)?, args.need_event("event")?);
-            let poll = results(&room, &fetch(&room, &id).await?, &s.me).await?;
+            let start = fetch(&room, &id, args.policy).await?;
+            let poll = results(&room, &start, &s.me, args.policy).await?;
             let content = json!({
                 "m.relates_to": { "rel_type": "m.reference", "event_id": id },
                 "org.matrix.msc3381.poll.end": {},
@@ -422,21 +433,7 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
             })?;
             status(host).await
         }
-        "create_recovery" => {
-            let recovery = s.client.encryption().recovery();
-            // Enabling again would replace the key that others may rely on.
-            if recovery.state() != RecoveryState::Disabled {
-                return Err(OpError::new("forbidden", "this account already has a recovery key")
-                    .hint("use it with `recover`"));
-            }
-            let key = recovery.enable().wait_for_backups_to_upload().await.map_err(|e| {
-                OpError::new(
-                    "server",
-                    format!("no recovery key was created: {}", crate::error::chain(&e)),
-                )
-            })?;
-            Ok(json!({ "recovery_key": key }))
-        }
+        "create_recovery" => create_recovery(s, &args).await,
         _ => Err(OpError::invalid(format!("unknown operation `{op}`"))),
     }
 }
@@ -452,7 +449,7 @@ async fn status(host: &Arc<Host>) -> OpResult {
         Ok(Some(device)) => device.is_cross_signed_by_owner(),
         _ => false,
     };
-    Ok(json!({
+    let mut out = json!({
         "logged_in": sync_error.as_ref().is_none_or(|e| e.code != "not_logged_in"),
         "user_id": session.me,
         "device_id": session.client.device_id(),
@@ -461,12 +458,125 @@ async fn status(host: &Arc<Host>) -> OpResult {
         "sliding_sync": !matches!(session.client.sliding_sync_version(), Version::None),
         "sync_error": sync_error.map(|e| e.to_json()),
         "device_verified": verified,
+        "key_sharing": if session.share_with_all { "all" } else { "signed" },
         "recovery": format!("{:?}", encryption.recovery().state()).to_lowercase(),
         "rooms_joined": session.client.joined_rooms().len(),
         "rooms_invited": session.client.invited_rooms().len(),
         "host_pid": std::process::id(),
         "data_dir": host.data_dir,
-    }))
+    });
+    // Better learned here than from the first message that does not go out.
+    if !verified && !session.share_with_all && out["logged_in"] == json!(true) {
+        out["warning"] = OpError::device_not_verified().to_json();
+    }
+    Ok(out)
+}
+
+/// Decides whom room keys go to, and opens the account again so that it holds from now on.
+async fn key_sharing(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
+    let with_all = match args.need("with")? {
+        "all" => true,
+        "signed" => false,
+        _ => return Err(OpError::invalid("`with` is signed or all")),
+    };
+    let _one = host.auth.lock().await;
+    let mut current = host.session.write().await;
+    let old = current.take().ok_or_else(OpError::not_logged_in)?;
+    let changed = Session::choose_sharing(&host.data_dir, with_all);
+    old.stop().await;
+    // Whoever is still sending with it finishes first: the encryption keys have one writer.
+    for _ in 0..500 {
+        if Arc::strong_count(&old) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(old);
+    *current = Session::restore(&host.data_dir, host.events.clone()).await?;
+    drop(current);
+    changed?;
+    status(host).await
+}
+
+/// Takes a person's present identity as theirs, after it has changed.
+async fn accept_identity(s: &Session, args: &Args<'_>) -> OpResult {
+    let target = user(args.need("user")?)?;
+    if target.as_str() == s.me {
+        return Err(OpError::invalid("your own devices are verified with `vena verify`"));
+    }
+    let store = |e: &dyn std::error::Error| OpError::new("internal", crate::error::chain(e));
+    let identity = s.client.encryption().request_user_identity(&target).await?;
+    let identity = identity
+        .ok_or_else(|| OpError::new("not_found", format!("{target} has no encryption identity")))?;
+    // Withdrawing takes the new identity as known, too.
+    if identity.has_verification_violation() {
+        identity.withdraw_verification().await.map_err(|e| store(&e))?;
+    } else {
+        identity.pin().await.map_err(|e| store(&e))?;
+    }
+    let key = identity.master_key().get_first_key().map(|key| key.to_base64());
+    Ok(json!({ "user_id": target, "trusted": true, "identity_key": key }))
+}
+
+/// Makes the recovery key, and before that the identity it is for, where there is none.
+async fn create_recovery(s: &Session, args: &Args<'_>) -> OpResult {
+    let encryption = s.client.encryption();
+    let recovery = encryption.recovery();
+    let failed = |e: &dyn std::error::Error| {
+        OpError::new("server", format!("no recovery key was created: {}", crate::error::chain(e)))
+    };
+    let me = user(&s.me)?;
+    let password = |session: Option<String>| -> Result<uiaa::AuthData, OpError> {
+        let password = args.str("password").ok_or_else(|| {
+            OpError::new("password_required", "the server wants your password for this")
+        })?;
+        let user = uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(s.me.clone()));
+        let mut password = uiaa::Password::new(user, password.to_owned());
+        password.session = session;
+        Ok(uiaa::AuthData::Password(password))
+    };
+    if args.flag("reset") {
+        if let Some(handle) = recovery.reset_identity().await.map_err(|e| failed(&e))? {
+            let auth = match handle.auth_type() {
+                CrossSigningResetAuthType::Uiaa(_) => password(None),
+                CrossSigningResetAuthType::OAuth(info) => Err(OpError::new(
+                    "forbidden",
+                    "the server wants you to approve this on its website first",
+                )
+                .hint(format!("open {} and then run this again", info.approval_url))),
+            };
+            let done = match auth {
+                Ok(auth) => handle.reset(auth).await.map_err(|e| failed(&e)),
+                Err(error) => Err(error),
+            };
+            if done.is_err() {
+                handle.cancel().await;
+            }
+            done?;
+        }
+    } else {
+        // Enabling again would replace the key that others may rely on.
+        if recovery.state() != RecoveryState::Disabled {
+            return Err(OpError::new("forbidden", "this account already has a recovery key")
+                .hint("use it with `vena recover`; if it is lost, `vena create-recovery --reset` starts over"));
+        }
+        if encryption.request_user_identity(&me).await?.is_none()
+            && let Err(error) = encryption.bootstrap_cross_signing(None).await
+        {
+            let Some(info) = error.as_uiaa_response() else { return Err(error.into()) };
+            encryption.bootstrap_cross_signing(Some(password(info.session.clone())?)).await?;
+        }
+        // Without the keys that sign devices, the recovery key would unlock none.
+        if !encryption.cross_signing_status().await.is_some_and(|status| status.is_complete()) {
+            return Err(OpError::new(
+                "device_not_verified",
+                "this device does not have the account's signing keys, which a recovery key is for",
+            )
+            .hint("`vena verify` with another device of yours first, or create the key there. If there is none, `vena create-recovery --reset` starts over"));
+        }
+    }
+    let key = recovery.enable().wait_for_backups_to_upload().await.map_err(|e| failed(&e))?;
+    Ok(json!({ "recovery_key": key }))
 }
 
 async fn login(host: &Arc<Host>, args: &Args<'_>) -> OpResult {
@@ -642,24 +752,30 @@ async fn threads(s: &Session, args: &Args<'_>) -> OpResult {
         ..ListThreadsOptions::default()
     };
     let page = room.list_threads(options).await?;
-    let roots = readable(&room, &page.chunk).await;
+    let mut left_out = 0;
+    let roots = trust::sift(args.policy, readable(&room, &page.chunk).await, &mut left_out);
     // One at a time, because folding would drop the order of the last answers.
     let roots: Vec<Value> =
         roots.iter().filter_map(|r| timeline::fold(std::slice::from_ref(r), &s.me).pop()).collect();
-    Ok(json!({ "room_id": room.room_id(), "threads": roots, "before": page.prev_batch_token }))
+    let out =
+        json!({ "room_id": room.room_id(), "threads": roots, "before": page.prev_batch_token });
+    Ok(with_left_out(args.policy, out, left_out))
 }
 
 async fn pins(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let ids = room.load_pinned_events().await?.unwrap_or_default();
+    let mut left_out = 0;
     let mut messages = Vec::new();
     for id in ids.iter().rev().take(args.limit(20) as usize) {
         // A pin can outlive its message.
-        if let Ok(event) = fetch(&room, id).await {
-            messages.extend(timeline::fold(&[event], &s.me));
+        if let Ok(event) = fetch(&room, id, &Value::Null).await {
+            let event = trust::sift(args.policy, vec![event], &mut left_out);
+            messages.extend(timeline::fold(&event, &s.me));
         }
     }
-    Ok(json!({ "room_id": room.room_id(), "messages": messages, "total": ids.len() }))
+    let out = json!({ "room_id": room.room_id(), "messages": messages, "total": ids.len() });
+    Ok(with_left_out(args.policy, out, left_out))
 }
 
 async fn send_raw(
@@ -704,7 +820,7 @@ async fn ask_poll(s: &Session, args: &Args<'_>) -> OpResult {
 }
 
 /// A poll with its votes, which the server keeps apart from it.
-async fn results(room: &Room, start: &Value, me: &str) -> OpResult {
+async fn results(room: &Room, start: &Value, me: &str, policy: &Value) -> OpResult {
     let id = start["event_id"].as_str().and_then(|id| OwnedEventId::try_from(id).ok());
     let not_poll = || OpError::invalid("this message is not a poll");
     let id = id.ok_or_else(not_poll)?;
@@ -728,16 +844,19 @@ async fn results(room: &Room, start: &Value, me: &str) -> OpResult {
             break;
         }
     }
-    timeline::tally(start, &related, me).ok_or_else(not_poll)
+    let mut left_out = 0;
+    let related = trust::sift(policy, related, &mut left_out);
+    let poll = timeline::tally(start, &related, me).ok_or_else(not_poll)?;
+    Ok(with_left_out(policy, poll, left_out))
 }
 
 /// Adds the counts to the polls among `messages`.
-async fn count_polls(room: &Room, messages: &mut [Value], me: &str) {
+async fn count_polls(room: &Room, messages: &mut [Value], me: &str, policy: &Value) {
     for message in messages.iter_mut().filter(|m| m["type"] == "poll").rev().take(10) {
         let id = message["event_id"].as_str().and_then(|id| OwnedEventId::try_from(id).ok());
         let Some(id) = id else { continue };
-        if let Ok(start) = fetch(room, &id).await
-            && let Ok(poll) = results(room, &start, me).await
+        if let Ok(start) = fetch(room, &id, policy).await
+            && let Ok(poll) = results(room, &start, me, policy).await
         {
             message["poll"] = poll;
         }
@@ -747,8 +866,8 @@ async fn count_polls(room: &Room, messages: &mut [Value], me: &str) {
 async fn vote(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let id = args.need_event("event")?;
-    let start = fetch(&room, &id).await?;
-    let poll = results(&room, &start, &s.me).await?;
+    let start = fetch(&room, &id, args.policy).await?;
+    let poll = results(&room, &start, &s.me, args.policy).await?;
     if poll["ended"] == json!(true) {
         return Err(OpError::new("forbidden", "this poll has ended"));
     }
@@ -772,7 +891,7 @@ async fn vote(s: &Session, args: &Args<'_>) -> OpResult {
         "org.matrix.msc3381.poll.response": { "answers": chosen },
     });
     send_raw(&room, "org.matrix.msc3381.poll.response", content, args.txn()?).await?;
-    let poll = results(&room, &start, &s.me).await?;
+    let poll = results(&room, &start, &s.me, args.policy).await?;
     Ok(json!({ "room_id": room.room_id(), "event_id": id, "poll": poll }))
 }
 
@@ -891,7 +1010,7 @@ async fn profile(s: &Session, args: &Args<'_>) -> OpResult {
 /// An image as rows of RGB pixels, small enough to draw in a terminal.
 async fn preview(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
-    let event = fetch(&room, &args.need_event("event")?).await?;
+    let event = fetch(&room, &args.need_event("event")?, args.policy).await?;
     let not_image = || OpError::invalid("this message has no image");
     let source = match attachment(event)? {
         MessageType::Image(image) => {
@@ -959,7 +1078,15 @@ fn raw(event: &TimelineEvent) -> Option<Value> {
     event.raw().deserialize_as_unchecked::<Value>().ok()
 }
 
-/// The events as JSON, in order. Missing keys are fetched from the key backup first: the SDK does
+/// Tells a strict caller how much it does not see, so that nothing goes missing in silence.
+fn with_left_out(policy: &Value, mut out: Value, left_out: u64) -> Value {
+    if trust::strict(policy) {
+        out["left_out"] = json!(left_out);
+    }
+    out
+}
+
+/// The events as JSON, in order, marked by `trust`. Missing keys are fetched from the key backup first: the SDK does
 /// that only in the background, which would leave this answer unreadable and the next one fine.
 async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
     let backups = room.client().encryption().backups();
@@ -968,7 +1095,8 @@ async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
     let mut fetched: HashMap<String, bool> = HashMap::new();
     let mut out = Vec::new();
     for event in events {
-        let Some(mut value) = raw(event) else { continue };
+        let mut event = event.clone();
+        let Some(value) = raw(&event) else { continue };
         let locked = value["type"] == "m.room.encrypted";
         if let Some(key) = value["content"]["session_id"].as_str().filter(|_| enabled && locked) {
             let found = match fetched.get(key) {
@@ -981,22 +1109,22 @@ async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
                 }
             };
             if found
-                && let Ok(event) = room.decrypt_event(event.raw().cast_ref_unchecked(), None).await
-                && let Some(readable) = raw(&event)
+                && let Ok(open) = room.decrypt_event(event.raw().cast_ref_unchecked(), None).await
             {
-                value = readable;
+                event = open;
             }
         }
-        out.push(value);
+        out.push(event);
     }
-    out
+    trust::mark(room, &out).await
 }
 
 /// One event from the server, decrypted if at all possible.
-async fn fetch(room: &Room, id: &EventId) -> Result<Value, OpError> {
+async fn fetch(room: &Room, id: &EventId, policy: &Value) -> Result<Value, OpError> {
     let event = room.event(id, None).await?;
     let value = readable(room, std::slice::from_ref(&event)).await.pop();
-    value.ok_or_else(|| OpError::new("internal", "the event is not valid JSON"))
+    let value = value.ok_or_else(|| OpError::new("internal", "the event is not valid JSON"))?;
+    trust::allow(policy, value)
 }
 
 /// Messages up to `limit`, oldest first, and the token for the ones before them.
@@ -1005,6 +1133,8 @@ async fn history(
     me: &str,
     limit: u64,
     before: Option<&str>,
+    policy: &Value,
+    left_out: &mut u64,
 ) -> Result<(Vec<Value>, Option<String>), OpError> {
     let mut from = before.map(ToOwned::to_owned);
     // Newest first, the way the server pages backwards.
@@ -1014,7 +1144,7 @@ async fn history(
         let mut options = MessagesOptions::backward().from(from.as_deref());
         options.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
         let page = room.messages(options).await?;
-        events.extend(readable(room, &page.chunk).await);
+        events.extend(trust::sift(policy, readable(room, &page.chunk).await, left_out));
         from = page.end.filter(|_| !page.chunk.is_empty());
         let count = events
             .iter()
@@ -1031,6 +1161,7 @@ async fn history(
 async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
     let limit = args.limit(30);
+    let mut left_out = 0;
     let (mut messages, next) = match args.event("thread")? {
         Some(root) => {
             let options = RelationsOptions {
@@ -1042,25 +1173,30 @@ async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
             let page = room.relations(root.clone(), options).await?;
             let mut events = readable(&room, &page.chunk).await;
             if page.next_batch_token.is_none() {
-                events.push(fetch(&room, &root).await?);
+                events.push(fetch(&room, &root, &Value::Null).await?);
             }
             events.reverse();
+            let events = trust::sift(args.policy, events, &mut left_out);
             (timeline::fold(&events, &s.me), page.next_batch_token)
         }
-        None => history(&room, &s.me, limit, args.str("before")).await?,
+        None => {
+            let before = args.str("before");
+            history(&room, &s.me, limit, before, args.policy, &mut left_out).await?
+        }
     };
-    count_polls(&room, &mut messages, &s.me).await;
-    Ok(json!({
+    count_polls(&room, &mut messages, &s.me, args.policy).await;
+    let out = json!({
         "room_id": room.room_id(), "room_name": room_name(&room).await,
         "messages": messages, "before": next,
-    }))
+    });
+    Ok(with_left_out(args.policy, out, left_out))
 }
 
 async fn event(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
-    let raw = fetch(&room, &args.need_event("event")?).await?;
+    let raw = fetch(&room, &args.need_event("event")?, args.policy).await?;
     let message = timeline::fold(std::slice::from_ref(&raw), &s.me).pop();
-    Ok(json!({ "room_id": room.room_id(), "message": message, "raw": raw }))
+    Ok(json!({ "room_id": room.room_id(), "message": message, "raw": trust::unmarked(raw) }))
 }
 
 async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
@@ -1080,7 +1216,9 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
             let receipt = room.load_user_receipt(kind, &ReceiptThread::Unthreaded, &me).await?;
             read.extend(receipt.map(|(id, _)| id.to_string()));
         }
-        let (mut messages, _) = history(&room, &s.me, per_room, None).await?;
+        let mut left_out = 0;
+        let (mut messages, _) =
+            history(&room, &s.me, per_room, None, args.policy, &mut left_out).await?;
         let last_read = messages.iter().rposition(|m| {
             m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
         });
@@ -1090,11 +1228,12 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
         }
         let extra = messages.len().saturating_sub(per_room as usize);
         messages.drain(..extra);
-        out.push(json!({
+        let entry = json!({
             "room_id": room.room_id(), "name": room_name(&room).await,
             "unread": unread, "mentions": mentions,
             "messages": messages, "more": extra > 0 || !complete,
-        }));
+        });
+        out.push(with_left_out(args.policy, entry, left_out));
     }
     let invites: Vec<Value> = {
         let mut all = Vec::new();
@@ -1120,9 +1259,16 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     let seconds = args.args["timeout"].as_u64().unwrap_or(45).clamp(1, 3600);
     // Subscribe before looking back, so that nothing falls between the two.
     let mut events = host.events.subscribe();
+    let mut left_out = 0;
     if let Some(after) = args.event("after")? {
         let room = room.ok_or_else(|| OpError::invalid("`after` needs `room`"))?;
-        let (messages, _) = history(&room, &s.me, MAX_LIMIT, None).await?;
+        // Read whole, because `after` may itself be a message that is left out.
+        let (messages, _) =
+            history(&room, &s.me, MAX_LIMIT, None, &Value::Null, &mut left_out).await?;
+        let open = trust::strict(args.policy) && !room.encryption_state().is_encrypted();
+        let hidden = |message: &Value| {
+            open || (trust::strict(args.policy) && message.get("unverified").is_some())
+        };
         let Some(at) = messages.iter().position(|m| m["event_id"] == after.as_str()) else {
             return Err(OpError::new(
                 "not_found",
@@ -1131,7 +1277,11 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
             .hint("read `messages` and pass the newest event ID"));
         };
         let room_id = room.room_id().as_str();
-        if let Some(found) = messages[at + 1..].iter().find(|m| want.matches(room_id, m)) {
+        for found in messages[at + 1..].iter().filter(|m| want.matches(room_id, m)) {
+            if hidden(found) {
+                left_out += 1;
+                continue;
+            }
             return Ok(
                 json!({ "room_id": room_id, "room_name": room_name(&room).await, "message": found }),
             );
@@ -1151,10 +1301,12 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
                 return Err(OpError::closing());
             }
             Err(_) => {
-                return Err(OpError::new(
-                    "timeout",
-                    format!("no matching message within {seconds} s"),
-                ));
+                let error =
+                    OpError::new("timeout", format!("no matching message within {seconds} s"));
+                return Err(match left_out {
+                    0 => error,
+                    n => error.hint(format!("{n} messages of unverified senders were left out")),
+                });
             }
         };
         let room_id = event["room_id"].as_str().unwrap_or_default();
@@ -1162,6 +1314,10 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
             && room_allowed(args.policy, room_id)
             && want.matches(room_id, &event["message"])
         {
+            if !visible(&json!({ "policy": args.policy }), &event) {
+                left_out += 1;
+                continue;
+            }
             return Ok(json!({
                 "room_id": room_id, "room_name": event["room_name"], "message": event["message"]
             }));
@@ -1300,7 +1456,7 @@ fn attachment(mut event: Value) -> Result<MessageType, OpError> {
 
 async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
-    let event = fetch(&room, &args.need_event("event")?).await?;
+    let event = fetch(&room, &args.need_event("event")?, args.policy).await?;
     let (name, source) = match attachment(event)? {
         MessageType::Image(m) => (m.filename().to_owned(), m.source),
         MessageType::File(m) => (m.filename().to_owned(), m.source),
@@ -1464,6 +1620,9 @@ mod tests {
         assert!(!visible(&request, &json!({ "room_id": "!b:hs" })));
         assert!(visible(&json!({}), &json!({ "room_id": "!b:hs" })));
         assert!(!visible(&json!({ "args": { "room": "!a:hs" } }), &json!({ "room_id": "!b:hs" })));
+        let strict = json!({ "policy": { "verified": true } });
+        assert!(!visible(&strict, &json!({ "room_id": "!a:hs", "proven": false })));
+        assert!(visible(&strict, &json!({ "room_id": "!a:hs", "proven": true })));
     }
 
     #[test]

@@ -166,6 +166,15 @@ priv fn Chat.say(mut c: Chat, text: str) {
     c.failed = false
 }
 
+/// An error with its way out, in the pane.
+priv fn Chat.explain(mut c: Chat, error: std.json.Cursor) {
+    c.panel = wrap(one_line("${text_at(error, "message")}."), 60)
+    c.panel.push("")
+    for line in wrap(one_line(text_at(error, "hint")), 60) { c.panel.push(line.clone()) }
+    c.panel.push("")
+    c.panel.push("Esc closes")
+}
+
 priv fn Chat.warn(mut c: Chat, text: str) {
     c.status = one_line(text)
     c.failed = true
@@ -301,6 +310,8 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         }
         // Reading receipts are a courtesy; failing to send one is not worth a warning.
         if op != "read" { c.warn(reply.message()) }
+        // These need more than a line, because nothing goes out until the person has done something.
+        if one_of(reply.code(), ["device_not_verified", "identity_changed"]) { c.explain(cursor(reply.error)) }
         return
     }
     let data = cursor(reply.data)
@@ -323,6 +334,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
         c.say("Saved to ${text_at(data, "path")}")
     } else if op == "status" {
         c.me = text_at(data, "user_id")
+        if raw_at(data, "warning") != "null" { c.explain(cursor(raw_at(data, "warning"))) }
         if !flag_at(data, "logged_in") { c.warn("Not logged in. Leave with Ctrl-C and run: vena login @name:server") }
     } else if op == "rooms" {
         c.set_rooms(data)
@@ -375,7 +387,7 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
     let here = text_at(e, "room_id") == c.open && !c.open.is_empty()
     if flag_at(e, "notify") && c.notify && (!here || !c.focused) {
         let m = cursor(raw_at(e, "message"))
-        c.notices.push((one_line(text_at(e, "room_name")), one_line("${text_at(m, "sender")}: ${body_of(m)}")))
+        c.notices.push((one_line(text_at(e, "room_name")), one_line("${if doubt_of(m).is_empty() { "" } else { "UNVERIFIED " }}${text_at(m, "sender")}: ${body_of(m)}")))
     }
     if here && kind == "message" && (c.pane == .Room || c.pane is .Thread { .. }) {
         let m = raw_at(e, "message")
@@ -625,7 +637,7 @@ Commands
   /kick @USER   /ban @USER   /unban @USER
   /threads   /pins   /file PATH   /poll QUESTION | ANSWER | ANSWER
   /profile [@USER]   /name NEW NAME   /avatar PATH
-  /devices [@USER]   /verify [@USER]
+  /devices [@USER]   /verify [@USER]   /trust @USER
   //text sends a message that starts with a slash
 """
 
@@ -644,6 +656,7 @@ priv fn Chat.command(mut c: Chat, line: str) {
     } else if name == "/dm" && given { c.ask("create", "", "{\"direct\":true,\"invite\":[${quote(rest)}]}")
     } else if name == "/devices" { c.ask("devices", "", user)
     } else if name == "/verify" { c.ask("verify_start", "", user)
+    } else if name == "/trust" && given { c.ask("trust", "", user)
     } else if name == "/profile" { c.ask("profile", "", user)
     } else if name == "/name" && given { c.ask("set_profile", "", "{\"name\":${quote(rest)}}")
     } else if name == "/avatar" && given { c.ask("set_avatar", "", "{\"path\":${quote(rest)}}")
@@ -786,7 +799,7 @@ priv fn Chat.scroll_down(mut c: Chat, lines: u64) {
 }
 
 @derive(Copy, Eq)
-pub enum Look { Sender, Me, Body, Quiet, Image }
+pub enum Look { Sender, Me, Body, Quiet, Image, Warn }
 
 /// `event` is the message a row belongs to, and `line` the line of a picture it shows.
 pub struct Row { pub text: str, pub look: Look, pub event: str = "", pub line: u64 = 0 }
@@ -832,6 +845,15 @@ pub fn rows(c: Chat, width: u64) -> Vec<Row> {
         if !text_at(m, "reply_to").is_empty() { marks.push(" (reply)") }
         if !text_at(m, "thread").is_empty() && c.pane == .Room { marks.push(" (thread)") }
         if number_at(m, "thread_count") > 0 { marks.push(" (${number_at(m, "thread_count")} in thread)") }
+        let doubt = doubt_of(m)
+        if !doubt.is_empty() {
+            // Old messages from the key backup are all of this kind; a mark is enough for them.
+            if doubt_code(m) == "unproven" { marks.push(" (origin not proven)") } else {
+                for line in wrap(safe("! UNVERIFIED: $doubt"), width - std.num.min(width, 2)) {
+                    out.push(Row { text: "  $line", look: .Warn, event: event.clone() })
+                }
+            }
+        }
         for line in wrap(safe("${body_of(m)}$marks"), width - std.num.min(width, 2)) {
             out.push(Row { text: "  $line", look: .Body, event: event.clone() })
         }
@@ -997,6 +1019,7 @@ priv fn draw_messages(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u
                 .Me => th.ok,
                 .Body | .Image => th.text,
                 .Quiet => th.quiet,
+                .Warn => th.danger,
             }
             v.row_keyed("row-$i", tui.Box { width: .Fill, height: .Fixed(1), background: if on { th.selected } else { th.base } }) { mut v =>
                 if row.look == .Image {

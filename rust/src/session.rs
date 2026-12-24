@@ -20,6 +20,7 @@ use matrix_sdk::{
         },
     },
     config::{RequestConfig, SyncSettings},
+    deserialized_responses::TimelineEvent,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
         api::client::{filter::FilterDefinition, sync::sync_events::v3::Filter},
@@ -34,6 +35,7 @@ use matrix_sdk::{
     store::RoomLoadSettings,
     sync::RoomUpdates,
 };
+use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -43,7 +45,7 @@ use tokio::{
 
 use crate::{
     error::{OpError, chain},
-    timeline,
+    timeline, trust,
     verify::Flows,
 };
 
@@ -62,6 +64,9 @@ struct Saved {
     /// so an account keeps to the kind it began with.
     #[serde(default)]
     sliding: bool,
+    /// Whether room keys also go to devices their owner has not signed: the person's own choice.
+    #[serde(default)]
+    share_with_all: bool,
     /// One of the two, by how the account logged in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<MatrixSession>,
@@ -106,6 +111,7 @@ enum Sync {
 pub struct Session {
     pub client: Client,
     pub me: String,
+    pub share_with_all: bool,
     pub flows: Flows,
     activity: Activity,
     sync: watch::Receiver<Sync>,
@@ -199,6 +205,7 @@ async fn build(
     store: &Path,
     store_key: &str,
     sync: VersionBuilder,
+    share_with_all: bool,
 ) -> Result<Client, OpError> {
     // A key and not a passphrase: stretching one took over a second in every process.
     let key = from_hex(store_key)
@@ -217,6 +224,11 @@ async fn build(
         .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
         .sliding_sync_version_builder(sync)
         .handle_refresh_tokens()
+        .with_room_key_recipient_strategy(if share_with_all {
+            CollectStrategy::AllDevices
+        } else {
+            CollectStrategy::IdentityBasedStrategy
+        })
         .with_encryption_settings(EncryptionSettings {
             auto_enable_cross_signing: true,
             backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
@@ -240,7 +252,8 @@ impl Session {
         let Some(saved) = Saved::read(data_dir)? else { return Ok(None) };
         let sync = if saved.sliding { VersionBuilder::Unstable } else { VersionBuilder::None };
         let store = data_dir.join(&saved.store);
-        let client = build(&saved.homeserver, &store, &saved.store_key, sync).await?;
+        let client =
+            build(&saved.homeserver, &store, &saved.store_key, sync, saved.share_with_all).await?;
         keep_tokens(&client, data_dir)?;
         if let Some(session) = saved.oauth {
             client.oauth().restore_session(session, RoomLoadSettings::default()).await?;
@@ -249,7 +262,7 @@ impl Session {
         } else {
             return Err(OpError::new("internal", "session.json holds no session"));
         }
-        Ok(Some(Self::run(client, events)))
+        Ok(Some(Self::run(client, saved.share_with_all, events)))
     }
 
     pub async fn login(
@@ -266,10 +279,12 @@ impl Session {
         let folder = data_dir.join(&store);
         let result = async {
             let discover = if classic { VersionBuilder::None } else { VersionBuilder::Discover };
-            let client = match build(homeserver, &folder, &store_key, discover).await {
+            let client = match build(homeserver, &folder, &store_key, discover, false).await {
                 Ok(client) => client,
                 // Not every server has it, and the classic sync works everywhere.
-                Err(_) => build(homeserver, &folder, &store_key, VersionBuilder::None).await?,
+                Err(_) => {
+                    build(homeserver, &folder, &store_key, VersionBuilder::None, false).await?
+                }
             };
             let auth = client.matrix_auth();
             if matches!(credentials, Credentials::Password { .. }) {
@@ -301,6 +316,7 @@ impl Session {
                 store: store.clone(),
                 store_key: store_key.clone(),
                 sliding: !matches!(client.sliding_sync_version(), Version::None),
+                share_with_all: false,
                 session: None,
                 oauth: None,
             };
@@ -314,7 +330,7 @@ impl Session {
         }
         .await;
         match result {
-            Ok(client) => Ok(Self::run(client, events)),
+            Ok(client) => Ok(Self::run(client, false, events)),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&folder);
                 Err(error)
@@ -339,14 +355,25 @@ impl Session {
         Ok(())
     }
 
-    fn run(client: Client, events: broadcast::Sender<Arc<Value>>) -> Arc<Self> {
+    /// Writes down who gets room keys. It takes effect when the account is opened again.
+    pub fn choose_sharing(data_dir: &Path, with_all: bool) -> Result<(), OpError> {
+        let mut saved = Saved::read(data_dir)?.ok_or_else(OpError::not_logged_in)?;
+        saved.share_with_all = with_all;
+        saved.write(data_dir)
+    }
+
+    fn run(
+        client: Client,
+        share_with_all: bool,
+        events: broadcast::Sender<Arc<Value>>,
+    ) -> Arc<Self> {
         let (state, sync) = watch::channel(Sync::Starting);
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
         let flows = Flows::new(&client, events.clone());
         let task =
             tokio::spawn(keep_synced(client.clone(), me.clone(), activity.clone(), state, events));
-        Arc::new(Self { client, me, flows, activity, sync, task })
+        Arc::new(Self { client, me, share_with_all, flows, activity, sync, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -633,10 +660,22 @@ async fn publish(
             let gap = json!({ "type": "gap", "room_id": room_id, "room_name": name });
             let _ = events.send(Arc::new(gap));
         }
-        for event in &update.timeline.events {
-            let Ok(raw) = event.raw().deserialize_as_unchecked::<Value>() else { continue };
+        // Most rounds bring nothing but state and receipts, which need no look at the senders.
+        let wanted: Vec<TimelineEvent> = update
+            .timeline
+            .events
+            .iter()
+            .filter(|event| {
+                let raw = event.raw().deserialize_as_unchecked::<Value>();
+                raw.is_ok_and(|raw| timeline::classify(&raw, me).is_some())
+            })
+            .cloned()
+            .collect();
+        let marked = if wanted.is_empty() { Vec::new() } else { trust::mark(&room, &wanted).await };
+        for (event, raw) in wanted.iter().zip(marked) {
             if let Some(item) = timeline::classify(&raw, me) {
                 let mut live = timeline::live(item, room_id.as_str(), &name);
+                live["proven"] = json!(!trust::is_doubtful(&raw));
                 // What the account's push rules say, so that muted rooms stay quiet.
                 if raw["sender"] != me
                     && event.push_actions().is_some_and(|a| a.iter().any(Action::should_notify))

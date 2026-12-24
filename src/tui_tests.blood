@@ -378,6 +378,30 @@ test "a narrow or tiny terminal still draws" {
     let _ = screen(mut c, 71, 4)
 }
 
+const DOUBT: str = r#""unverified":{"code":"CODE","warning":"Sent from a device that its owner has not verified."}"#
+
+test "a message of doubtful origin says so before its text" {
+    let c = opened()
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"pay me\",${DOUBT.replace("CODE", "unsigned_device")}}]}")
+    let shown = rows(c, 70)
+    assert shown[1].look == .Warn && shown[1].text.contains("UNVERIFIED") && shown[2].text.contains("pay me")
+    assert screen(mut c, 100, 20).contains("! UNVERIFIED: Sent from a device")
+    c.on_event_json("{\"type\":\"message\",\"notify\":true,\"room_id\":\"!b\",\"room_name\":\"Beta\",\"message\":{\"event_id\":\"$$2\",\"sender\":\"@a:hs\",\"type\":\"text\",\"body\":\"hi\",${DOUBT}}}")
+    assert c.notices[0].1.starts_with("UNVERIFIED")
+}
+
+test "old messages from the key backup get a mark, not an alarm" {
+    let c = opened()
+    reply(mut c, "shown", "!a", "{\"messages\":[{\"event_id\":\"$$1\",\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"old\",${DOUBT.replace("CODE", "unproven")}}]}")
+    assert rows(c, 70)[1].text.contains("old (origin not proven)")
+}
+
+test "a message that could not be sent says what helps" {
+    let c = opened()
+    c.on_event_json(r#"{"type":"reply","tag":{"op":"send","room":"!a"},"reply":{"ok":false,"error":{"code":"device_not_verified","message":"not verified","hint":"run `vena recover`"}}}"#)
+    assert c.failed && screen(mut c, 90, 20).contains("run `vena recover`")
+}
+
 test "long text wraps and keeps every word" {
     let lines = wrap("the quick brown fox\n\njumps", 9)
     for line in lines { assert line.str_width() <= 9 }
