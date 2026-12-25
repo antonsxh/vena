@@ -19,6 +19,7 @@ use matrix_sdk::{
         },
     },
     config::{RequestConfig, SyncSettings},
+    cross_process_lock::CrossProcessLockConfig,
     deserialized_responses::TimelineEvent,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
@@ -51,6 +52,7 @@ use tokio::{
 
 use crate::{
     error::{OpError, chain},
+    opened::Reader,
     packs::ROOM_PACKS,
     platform, timeline, trust,
     verify::Flows,
@@ -125,6 +127,7 @@ pub struct Session {
     pub me: String,
     pub share_with_all: bool,
     pub flows: Flows,
+    pub reader: Reader,
     activity: Activity,
     sync: watch::Receiver<Sync>,
     /// Ends the wait of the sync, see `Source::next`.
@@ -238,6 +241,9 @@ async fn build(
     };
     builder
         .sqlite_store_with_config_and_cache_path(store, None::<&Path>)
+        // The lock of `Host` keeps other processes out. The SDK would guard against them as well, by
+        // writing to the database, and waiting for the disk, at every use of what it caches.
+        .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .user_agent(concat!("vena/", env!("CARGO_PKG_VERSION")))
         .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
         .sliding_sync_version_builder(sync)
@@ -408,6 +414,7 @@ impl Session {
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
         let flows = Flows::new(&client, events.clone());
+        let reader = Reader::default();
         let hurry = Arc::new(Notify::new());
         let task = tokio::spawn(keep_synced(
             client.clone(),
@@ -417,7 +424,7 @@ impl Session {
             events,
             hurry.clone(),
         ));
-        Arc::new(Self { client, me, share_with_all, flows, activity, sync, hurry, task })
+        Arc::new(Self { client, me, share_with_all, flows, reader, activity, sync, hurry, task })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -438,6 +445,11 @@ impl Session {
             Ok(Err(_)) => Err(OpError::closing()),
             Err(_) => Err(OpError::new("timeout", "the first sync has not finished yet")),
         }
+    }
+
+    /// Whether `ready` has nothing left to wait for.
+    pub fn is_ready(&self) -> bool {
+        matches!(*self.sync.borrow(), Sync::Ready)
     }
 
     /// To be called before something is sent to `room`. The first message into an encrypted room

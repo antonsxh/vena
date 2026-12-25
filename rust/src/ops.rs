@@ -5,7 +5,7 @@
 //! folder files may be read from or written to.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -26,9 +26,9 @@ use matrix_sdk::{
         reply::{EnforceThread, Reply},
     },
     ruma::{
-        EventId, OwnedDeviceId, OwnedEventId, OwnedServerName, OwnedTransactionId, OwnedUserId,
-        RoomAliasId, RoomId, RoomOrAliasId, UInt, UserId,
-        api::client::{room::create_room, space::get_hierarchy, uiaa},
+        EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedTransactionId,
+        OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, UInt, UserId,
+        api::client::{message::get_message_events, room::create_room, space::get_hierarchy, uiaa},
         assign,
         events::{
             InitialStateEvent, Mentions,
@@ -56,6 +56,7 @@ use tokio::{sync::broadcast, time::Instant};
 use crate::{
     error::{OpError, OpResult},
     host::Host,
+    opened::fetch_keys,
     packs,
     session::{Credentials, Session, room_name},
     timeline::{self, Item, Want},
@@ -64,7 +65,7 @@ use crate::{
 
 const MAX_LIMIT: u64 = 200;
 /// How many questions of one operation go to the server side by side.
-const AT_ONCE: usize = 8;
+pub const AT_ONCE: usize = 8;
 const MAX_FILE: u64 = 200 * 1024 * 1024;
 
 /// Whether losing the answer leaves nothing to worry about: reads, and sends, whose transaction id
@@ -297,13 +298,14 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
         _ => {}
     }
     let session = host.session().await?;
-    session.ready().await?;
     let s = &*session;
+    let early = async { Ok(if op == "messages" { early_page(s, &args).await } else { None }) };
+    let ((), early) = tokio::try_join!(s.ready(), early)?;
     match op {
         "rooms" => rooms(s, &args).await,
         "room" => room(s, &args).await,
         "members" => members(s, &args).await,
-        "messages" => messages(s, &args).await,
+        "messages" => messages(s, &args, early).await,
         "event" => event(s, &args).await,
         "inbox" => inbox(s, &args).await,
         "wait" => wait(host, s, &args).await,
@@ -1160,27 +1162,14 @@ fn with_left_out(policy: &Value, mut out: Value, left_out: u64) -> Value {
     out
 }
 
-/// The events as JSON, in order, marked by `trust`. Missing keys are fetched from the key backup first: the SDK does
-/// that only in the background, which would leave this answer unreadable and the next one fine.
+/// The events as JSON, in order, marked by `trust`. Missing keys are fetched from the key backup first.
 async fn readable(room: &Room, events: &[TimelineEvent]) -> Vec<Value> {
-    let backups = room.client().encryption().backups();
-    // Without the recovery key there is nothing to ask for.
-    let enabled = backups.are_enabled().await;
     let locked = |event: &TimelineEvent| {
-        let value = raw(event).filter(|v| enabled && v["type"] == "m.room.encrypted")?;
+        let value = raw(event).filter(|v| v["type"] == "m.room.encrypted")?;
         value["content"]["session_id"].as_str().map(ToOwned::to_owned)
     };
     let events: Vec<TimelineEvent> = events.iter().filter(|e| raw(e).is_some()).cloned().collect();
-    let sessions: HashSet<String> = events.iter().filter_map(locked).collect();
-    let fetched: HashSet<String> = stream::iter(sessions)
-        .map(|key| async {
-            let found = backups.download_room_key(room.room_id(), &key).await.unwrap_or(false);
-            found.then_some(key)
-        })
-        .buffer_unordered(AT_ONCE)
-        .filter_map(std::future::ready)
-        .collect()
-        .await;
+    let fetched = fetch_keys(room, events.iter().filter_map(locked).collect()).await;
     let out: Vec<TimelineEvent> = stream::iter(events)
         .map(|event| async {
             if locked(&event).is_some_and(|key| fetched.contains(&key))
@@ -1204,12 +1193,36 @@ async fn fetch(room: &Room, id: &EventId, policy: &Value) -> Result<Value, OpErr
     trust::allow(policy, value)
 }
 
-/// Messages up to `limit`, oldest first, and the token for the ones before them.
+/// A page of the history of a room, newest first, as the server has it.
+type Page = get_message_events::v3::Response;
+
+async fn page(room: &Room, limit: u64, from: Option<String>) -> matrix_sdk::HttpResult<Page> {
+    let mut request = get_message_events::v3::Request::backward(room.room_id().to_owned());
+    request.from = from;
+    request.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
+    room.client().send(request).await
+}
+
+/// What `messages` asks the server first, asked while a process that has just started still syncs.
+/// It is opened only after that, with the keys the sync brought. Whatever does not work out here is
+/// left to `messages`, which looks for the room again and reports what is wrong.
+async fn early_page(s: &Session, args: &Args<'_>) -> Option<(OwnedRoomId, Page)> {
+    if s.is_ready() || args.str("thread").is_some() {
+        return None;
+    }
+    let room = args.room(s).ok()?;
+    let page = page(&room, args.limit(30), args.str("before").map(ToOwned::to_owned)).await.ok()?;
+    Some((room.room_id().to_owned(), page))
+}
+
+/// Messages up to `limit`, oldest first, and the token for the ones before them. The first page may
+/// be there already.
 async fn history(
+    s: &Session,
     room: &Room,
-    me: &str,
     limit: u64,
     before: Option<&str>,
+    mut early: Option<Page>,
     policy: &Value,
     left_out: &mut u64,
 ) -> Result<(Vec<Value>, Option<String>), OpError> {
@@ -1218,24 +1231,26 @@ async fn history(
     let mut events: Vec<Value> = Vec::new();
     // Rooms full of joins and reactions need several pages for a few messages, but not endless ones.
     for _ in 0..8 {
-        let mut options = MessagesOptions::backward().from(from.as_deref());
-        options.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
-        let page = room.messages(options).await?;
-        events.extend(trust::sift(policy, readable(room, &page.chunk).await, left_out));
+        let page = match early.take() {
+            Some(page) => page,
+            None => page(room, limit, from.take()).await?,
+        };
+        let open = s.reader.open(room, &page.chunk).await;
+        events.extend(trust::sift(policy, trust::mark(room, &open).await, left_out));
         from = page.end.filter(|_| !page.chunk.is_empty());
         let count = events
             .iter()
-            .filter(|e| matches!(timeline::classify(e, me), Some(Item::Message(_))))
+            .filter(|e| matches!(timeline::classify(e, &s.me), Some(Item::Message(_))))
             .count();
         if from.is_none() || count as u64 >= limit {
             break;
         }
     }
     events.reverse();
-    Ok((timeline::fold(&events, me), from))
+    Ok((timeline::fold(&events, &s.me), from))
 }
 
-async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
+async fn messages(s: &Session, args: &Args<'_>, early: Option<(OwnedRoomId, Page)>) -> OpResult {
     let room = args.room(s)?;
     let limit = args.limit(30);
     let mut left_out = 0;
@@ -1258,7 +1273,8 @@ async fn messages(s: &Session, args: &Args<'_>) -> OpResult {
         }
         None => {
             let before = args.str("before");
-            history(&room, &s.me, limit, before, args.policy, &mut left_out).await?
+            let early = early.filter(|(id, _)| id == room.room_id()).map(|(_, page)| page);
+            history(s, &room, limit, before, early, args.policy, &mut left_out).await?
         }
     };
     count_polls(&room, &mut messages, &s.me, args.policy).await;
@@ -1287,7 +1303,7 @@ async fn unread_in(s: &Session, room: &Room, me: &UserId, args: &Args<'_>) -> Op
     }
     let mut left_out = 0;
     let (mut messages, _) =
-        history(room, &s.me, per_room, None, args.policy, &mut left_out).await?;
+        history(s, room, per_room, None, None, args.policy, &mut left_out).await?;
     let last_read = messages.iter().rposition(|m| {
         m["own"] == json!(true) || read.iter().any(|id| m["event_id"] == id.as_str())
     });
@@ -1351,7 +1367,7 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
         let room = room.ok_or_else(|| OpError::invalid("`after` needs `room`"))?;
         // Read whole, because `after` may itself be a message that is left out.
         let (messages, _) =
-            history(&room, &s.me, MAX_LIMIT, None, &Value::Null, &mut left_out).await?;
+            history(s, &room, MAX_LIMIT, None, None, &Value::Null, &mut left_out).await?;
         let open = trust::strict(args.policy) && !room.encryption_state().is_encrypted();
         let hidden = |message: &Value| {
             open || (trust::strict(args.policy) && message.get("unverified").is_some())

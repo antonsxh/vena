@@ -480,6 +480,49 @@ def test_packs(a, b, room):
     a.fails("not_found", 4, "pack-delete", pack)
 
 
+def test_read_again(a, b, room):
+    """A process that stays remembers what it has read, but nothing that may have changed since."""
+    key = a.ok("create-recovery")["recovery_key"]
+    fresh = Account("fresh", a.user, a.password)
+    fresh.login()
+    fresh.ok("key-sharing", "all")
+    m = Mcp(b)
+
+    def read(wanted):
+        """The newest messages, once they are as `wanted`: body, edited, doubt."""
+        end = time.time() + 15
+        while True:
+            page = m.data(m.tool("messages", room=room))[1]["messages"]
+            seen = [(x["body"], "edited" in x, x.get("unverified", {}).get("code")) for x in page]
+            if seen[-len(wanted):] == wanted:
+                # And the same once more, now that all of it is known.
+                again = m.data(m.tool("messages", room=room))[1]["messages"]
+                assert again == page, (page, again)
+                return page
+            assert time.time() < end, f"{seen} instead of {wanted}"
+            time.sleep(0.2)
+
+    one, two = (a.ok("send", room, text)["event_id"] for text in ("one", "two"))
+    fresh.ok("send", room, "three")
+    read([("one", False, None), ("two", False, None), ("three", False, "unsigned_device")])
+    a.ok("edit", room, one, "one, changed")
+    a.ok("react", room, one, "👍")
+    page = read([("one, changed", True, None), ("two", False, None), ("three", False, "unsigned_device")])
+    assert page[-3]["reactions"] == {"👍": 1}
+    a.ok("edit", room, one, "changed twice")
+    a.ok("redact", room, two)
+    read([("changed twice", True, None), ("three", False, "unsigned_device")])
+    # Its owner vouches for the device, and later starts over with another identity.
+    fresh.ok("recover", stdin=key + "\n")
+    read([("changed twice", True, None), ("three", False, None)])
+    a.ok("create-recovery", "--reset", env={"VENA_PASSWORD": a.password})
+    read([("changed twice", True, "identity_changed"), ("three", False, "identity_changed")])
+    b.ok("trust", a.user)
+    read([("changed twice", True, None), ("three", False, None)])
+    m.close()
+    fresh.ok("logout")
+
+
 def test_identity_change(a, b, room):
     """Someone who lost everything starts over, and the others are told that it may be somebody else."""
     a.ok("send", room, "before")

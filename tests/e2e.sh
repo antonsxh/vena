@@ -51,6 +51,7 @@ groups=(
     "verification moderation"
     "qr_verification sign_out"
     "unverified_senders"
+    "read_again"
     "identity_change"
     "accounts sso"
     "packs"
