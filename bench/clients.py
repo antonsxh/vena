@@ -1,10 +1,10 @@
 """How each measured program is logged in, asked and listened to. Every method ends when the thing
 is proven done, and raises `Failed` otherwise."""
-import json, os, shutil, subprocess, time
+import json, os, re, shutil, subprocess, time
 from pathlib import Path
 
 from drive import Failed, Http, Lines, Running, Terminal, from_pipe, once
-from seed import PASSWORD, URL, vena_env
+from seed import PASSWORD, URL, quoted, vena_env
 
 TOKEN = "benchmark-token-0123456789"
 
@@ -320,5 +320,50 @@ class Commander(Client):
     def listen(self):
         env = {**self.env(), "PYTHONUNBUFFERED": "1"}
         p = Running(self.argv("--listen", "forever", "--output", "json"), env, stdout=subprocess.PIPE)
+        p.lines = Lines(from_pipe(p.p.stdout))
+        return p
+
+
+class CommanderRs(Client):
+    """matrix-commander-rs, a program of its own in Rust. It takes no recovery key, so it gets no old keys.
+    It can be verified by comparing emoji, at a keyboard; `--bootstrap` would replace the account's
+    identity and with it what verifies the other devices. So its device stays unverified."""
+
+    def argv(self, *args):
+        return [self.binary, "--credentials", str(self.home / "credentials.json"), "--store", str(self.home / "store"), *args]
+
+    def login(self, room, text):
+        _, first = once(self.argv("--login", "password", "--homeserver", URL, "--user-login", f"@{self.world.account}:localhost",
+                                  "--password", PASSWORD, "--device", "bench", "--room-default", room), self.env())
+        return add(first, self.send(room, text)), {"login": first["wall"]}
+
+    def send(self, room, *texts, sync=False):
+        # Without a sync first, which the program offers for speed: the default waits for the server
+        # to have news, up to a minute. `sync` is for when there are some.
+        choice = [] if sync else ["--sync", "off"]
+        _, cost = once(self.argv("--room", room, *choice, "--message", *texts), self.env())
+        # It prints nothing, so the server is asked, after the clock has stopped.
+        device = json.loads((self.home / "credentials.json").read_text())["device_id"]
+        sent = self.world.me.ask("GET", f"rooms/{quoted(room)}/messages?dir=b&limit={len(texts)}")["chunk"]
+        if [(e["type"], e["content"].get("device_id")) for e in sent] != [("m.room.encrypted", device)] * len(texts):
+            raise Failed(f"not sent encrypted: {sent}")
+        return cost
+
+    def read(self, room, limit, marker):
+        # `tail` does not sync, and prints text whatever --output says.
+        def tail():
+            out, cost = once(self.argv("--room", room, "--listen", "tail", "--tail", str(limit), "--listen-self"), self.env())
+            return re.findall(r'^Message: type \w+: body "((?:[^"\\]|\\.)*)"', out, re.M), cost
+        bodies, cost = tail()
+        if len(bodies) < limit or marker and marker not in bodies[-1]:
+            # The key has not been fetched yet: what a person would do is to sync and ask again.
+            _, sync = once(self.argv("--listen", "once"), self.env())
+            bodies, again = tail()
+            cost = add(cost, sync, again)
+        check(bodies, limit, marker)
+        return cost
+
+    def listen(self):
+        p = Running(self.argv("--listen", "forever", "--output", "json"), self.env(), stdout=subprocess.PIPE)
         p.lines = Lines(from_pipe(p.p.stdout))
         return p

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Measures Vena against iamb, gomuks and matrix-commander, and prints the tables.
+# Measures Vena against iamb, gomuks, matrix-commander and matrix-commander-rs, and prints the tables.
 #
 #   bench/run.sh [NAME=PROGRAM ...]      the builds of Vena to compare; by default vena=./vena
 #
@@ -23,6 +23,9 @@ get iamb.tar.gz https://github.com/ulyssa/iamb/releases/download/v0.13.1/iamb-0.
 get gomuks https://github.com/gomuks/gomuks/releases/download/v0.2612.0/gomuks-amd64 \
     7a34814a0a1a9f10948e7ba060540874b0c004fd3af10a4cdfb641ae4bc603a8
 chmod 755 "$tools/gomuks"
+get matrix-commander-rs https://github.com/8go/matrix-commander-rs/releases/download/v0.14.0/matrix-commander-rs.x86_64-unknown-linux-gnu \
+    317f9ba710b3789d86a6ad6be5f780cefe911d6327aad767a9833ed3c6d93aab
+chmod 755 "$tools/matrix-commander-rs"
 [ -x "$tools/iamb/iamb" ] || { mkdir -p "$tools/iamb" && tar -xzf "$tools/iamb.tar.gz" -C "$tools/iamb" --strip-components 1; }
 if [ ! -x "$tools/commander/bin/matrix-commander" ]; then
     python3 -m venv "$tools/commander"
@@ -40,6 +43,7 @@ for one in "$@"; do venas+=(--vena "${one%%=*}=$(realpath "${one#*=}")"); done
 began=$(date +%s)
 for account in small large; do
     python3 bench/bench.py "$work" "${venas[@]}" --iamb "$tools/iamb/iamb" --gomuks "$tools/gomuks" \
-        --commander "$tools/commander/bin/matrix-commander" --account $account ${BENCH_OPTIONS:-}
+        --commander "$tools/commander/bin/matrix-commander" --commander-rs "$tools/matrix-commander-rs" \
+        --account $account ${BENCH_OPTIONS:-}
 done
 python3 bench/report.py "$work/results.jsonl" "$began"

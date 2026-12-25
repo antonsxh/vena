@@ -2,46 +2,59 @@
 
 [Back to the README](../README.md#benchmarks)
 
-The two runs used different computers. Compare times **within each table**. Only the first run included other clients, so the results do not establish how the optimized build ranks against them.
+All clients used the same local Synapse 1.167.1 and took turns on the same machine, an Intel Xeon E5-2699 v3 with Debian 13. The homeserver and the clients' folders were in RAM. Each cell gives the median elapsed time in milliseconds, and "Runs" the smallest number of measurements behind one cell of the row. A dash means that the client was not measured at that task. No measurement was flagged as disturbed by other programs.
 
-## Four clients on the same homeserver
+"Vena" is the current build. "Vena 0.2.0" is commit [ce83b74](https://github.com/antonsxh/vena/commit/ce83b74), from before the latest optimizations. The other clients are matrix-commander-rs 0.14.0, matrix-commander 8.0.6, iamb 0.13.1 and gomuks 0.2612.0.
 
-The benchmark used a local Synapse on Ubuntu 24.04 with an Intel Xeon E5-2630 v4. The small account had ten rooms. Each cell gives the median elapsed time in milliseconds. A dash means the test did not cover that client. None of the measurements below were flagged as disturbed.
+## 10 rooms
 
-| Task | Vena [169c3c6](https://github.com/antonsxh/vena/commit/169c3c65b10210bd0937c1b40b95cf9872043fff) | matrix-commander 8.0.6 | iamb 0.13.1 | gomuks 0.2612.0 | Runs per client |
-|---|---:|---:|---:|---:|---:|
-| Empty folder to first encrypted send | 1813 | 3941 | 1633 | 3008 | 5 |
-| CLI, send one message | 253 | 1863 | — | — | 7 |
-| CLI, read 200 messages | 457 | 2060 | — | — | 7 |
-| Terminal, restart until a missed message appears | 287 | — | 193 | — | 7 |
-| Terminal, show an incoming message | 131 | — | 1609 | — | 30 |
-| Server, read 400 older messages with keys from backup | 1077 | — | — | 2271 | 5 |
-| Server, fetch the latest 200 messages again | 202 | — | — | 101 | 7 |
-| Server, send 20 messages in sequence | 1623 | — | — | 1597 | 7 |
-| Server, deliver a live event | 131 | — | — | 75 | 30 |
+| Task | Vena | Vena 0.2.0 | matrix-commander-rs | matrix-commander | iamb | gomuks | Runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Empty folder to first encrypted message, device verified | 1107 | 1271 | — | — | 1415 | 2071 | 5 |
+| The same, device stays unverified | — | — | 723 | 1550 | — | — | 5 |
+| CLI, send one message, with a sync first | 143 | 204 | 191 | 779 | — | — | 11 |
+| CLI, send one message, without a sync | — | — | 92 | — | — | — | 11 |
+| CLI, read 30 messages | 95 | 190 | 128 | 739 | — | — | 11 |
+| CLI, read 200 messages | 157 | 238 | 181 | 836 | — | — | 11 |
+| CLI, print an incoming message | 76 | 84 | 83 | 74 | — | — | 15 |
+| CLI, send 20 messages in one process | — | — | 1366 | 2058 | — | — | 11 |
+| Terminal, restart until a missed message appears | 113 | 173 | — | — | 130 | — | 11 |
+| Terminal, show an incoming message | 77 | — | — | — | 1573 | — | 15 |
+| Terminal, Enter until the homeserver has the message | 14 | — | — | — | 15 | — | 15 |
+| Server, restart until it gives out a missed message | 89 | 141 | — | — | — | 127 | 11 |
+| Server, deliver a live event | 74 | 85 | — | — | — | 78 | 15 |
+| Server, fetch the latest 200 messages again | 62 | 63 | — | — | — | 103 | 11 |
+| Server, read 400 older messages with keys from backup | 499 | 531 | — | — | — | 1728 | 5 |
+| Server, read the same 400 again | 142 | 143 | — | — | — | 211 | 5 |
+| Server, send 20 messages in sequence | 1463 | 1539 | — | — | — | 1603 | 11 |
 
-The CLI tests include starting a new process. The terminal and server latency tests start when the homeserver receives a message. They end when the message appears on screen or reaches the server's event stream. The gomuks tests use its backend without a browser.
+## 300 rooms
 
-The 300-room run stopped while waiting for gomuks to deliver decrypted events. The chart omits that incomplete comparison.
+| Task | Vena | Vena 0.2.0 | matrix-commander-rs | matrix-commander | iamb | Runs |
+|---|---:|---:|---:|---:|---:|---:|
+| Empty folder to first encrypted message, device verified | 12336 | 15911 | — | — | 13830 | 2 |
+| The same, device stays unverified | — | — | 11628 | 9423 | — | 2 |
+| CLI, send one message, with a sync first | 207 | 280 | 248 | 2622 | — | 7 |
+| CLI, send one message, without a sync | — | — | 126 | — | — | 7 |
+| CLI, read 30 messages | 152 | 205 | 151 | 2499 | — | 7 |
+| CLI, read 200 messages | 203 | 293 | 221 | 2783 | — | 7 |
+| Terminal, restart until a missed message appears | 151 | 239 | — | — | 379 | 7 |
+| Server, restart until it gives out a missed message | 126 | 178 | — | — | — | 7 |
 
-## Vena before and after the read optimizations
+An earlier run with 300 rooms stopped while waiting for gomuks to deliver decrypted events, so gomuks was left out here. There were only two logins for each client.
 
-Both builds ran on the same four logical CPUs of a Xeon E5-2699 v3. Synapse and the clients' working directories were in RAM. Each build used its own Matrix device. The table gives medians in milliseconds for the same three tasks at two account sizes.
+## What the numbers mean
 
-| Rooms | Task | Before [169c3c6](https://github.com/antonsxh/vena/commit/169c3c65b10210bd0937c1b40b95cf9872043fff) | After [8400697](https://github.com/antonsxh/vena/commit/840069715ce969905e2fd9d7e65e6b63a78e2da0) | Runs per build |
-|---:|---|---:|---:|---:|
-| 10 | CLI, read 200 messages | 294 | 195 | 7 |
-| 10 | Server, read 400 older messages with keys from backup | 956 | 461 | 3 |
-| 10 | Server, fetch the latest 200 messages again | 195 | 46 | 3 |
-| 300 | CLI, read 200 messages | 357 | 251 | 7 |
-| 300 | Server, read 1000 older messages with keys from backup | 3643 | 2256 | 3 |
-| 300 | Server, fetch the latest 200 messages again | 193 | 55 | 3 |
-
-For the repeated read, the server first reads 200 messages, then fetches the same page from Synapse again. Only the second request is timed. The optimized build can reuse messages it has already decrypted.
+- **Command line:** the time includes starting a new process. Vena always syncs before it sends, so that new members and devices get the key and removed ones do not. matrix-commander-rs does so by default as well, but then waits up to a minute if there is no news. In the row with a sync, three messages had arrived since the last command. With `--sync off` it sends sooner than Vena, without looking for changes first.
+- **First login:** Vena, iamb and gomuks proved their device with the recovery key, which also gives them the key backup. The two commanders cannot do that without a person comparing emoji. Their first message is sent from an unverified device, and they have no old keys. That is less work, so it has a row of its own.
+- **Sending 20 messages** in one process has no counterpart in Vena's command line. Compare it with care to the server's row: there, Vena syncs all the time.
+- **Incoming messages** are timed from the moment the homeserver has accepted the message until it is on screen, printed, or in the server's event stream. Differences of a few milliseconds in these rows are within the spread between runs.
+- **gomuks** was measured as a server, without a browser.
+- **Old messages:** the first of the two rows fetches the keys from the backup. For the repeated reads, the page comes from the homeserver again, while Vena remembers what it has decrypted.
 
 ## Running the benchmark
 
-On a quiet Linux x86-64 machine, [build Vena](../README.md#build) and run [`bench/run.sh`](../bench/run.sh) from the repository root. It downloads the other clients, creates a local Synapse with both test accounts and prints the tables. Run it at the earlier Vena commit to repeat the first comparison.
+On a quiet Linux x86-64 machine, [build Vena](../README.md#build) and run [`bench/run.sh`](../bench/run.sh) from the repository root. It downloads the other clients, creates a local Synapse with both test accounts and prints the tables. Add `--vena NAME=PROGRAM` to [`bench.py`](../bench/bench.py) for each further Vena build.
 
 ```sh
 work=$(mktemp -d)
@@ -59,4 +72,4 @@ python3 bench/bench.py "$pair" --account small \
 python3 bench/report.py "$pair/results.jsonl"
 ```
 
-The default run uses more repetitions than the shorter Vena-only run above. The [report](../bench/report.py) includes ranges and counts of measurements flagged for competing CPU use.
+The [report](../bench/report.py) includes ranges and counts of measurements flagged for competing CPU use.

@@ -201,10 +201,10 @@ The encryption keys can have only one writer. The first `vena` process that need
 
 ## Benchmarks
 
-Vena showed incoming messages sooner than iamb, while iamb started up faster. The first chart compares clients on a 10-room account. The second shows how much time Vena's read optimizations saved in a separate test on another machine.
+With the same steps, Vena was the fastest of five clients at every task in the chart. matrix-commander-rs can send sooner if it does not sync first, and reaches its first message sooner without verifying the device. The lower part shows what the latest optimizations saved.
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="Median times for Vena and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's read times before and after optimization" width="100%">
+  <img src="assets/benchmarks.svg" alt="Median times for Vena, matrix-commander-rs and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's times before and after its latest optimizations" width="100%">
 </p>
 
 [Measurements, client versions and how to repeat the tests](docs/benchmarks.md)
