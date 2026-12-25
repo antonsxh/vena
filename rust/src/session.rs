@@ -144,6 +144,8 @@ pub struct Session {
     sync: watch::Receiver<Sync>,
     /// Ends the wait of the sync, see `Source::next`.
     hurry: Arc<Notify>,
+    /// Turns true when the news of the first sync has been told, which is after `Sync::Ready`.
+    told: watch::Receiver<bool>,
     /// Turns true when the SDK has prepared the encryption.
     set_up: watch::Receiver<bool>,
     /// Held by the sync from the first news it passes on in a round until that round ends.
@@ -497,6 +499,7 @@ impl Session {
         let hurry = Arc::new(Notify::new());
         // Only one caller can wait for the SDK itself, so this one does and tells all others.
         let (prepared, set_up) = watch::channel(false);
+        let (telling, told) = watch::channel(false);
         let waiting = client.clone();
         tokio::spawn(async move {
             waiting.encryption().wait_for_e2ee_initialization_tasks().await;
@@ -511,8 +514,14 @@ impl Session {
             announced: HashSet::new(),
             unfinished: unfinished.clone(),
         };
-        let task =
-            tokio::spawn(keep_synced(client.clone(), relay, state, hurry.clone(), set_up.clone()));
+        let task = tokio::spawn(keep_synced(
+            client.clone(),
+            relay,
+            state,
+            telling,
+            hurry.clone(),
+            set_up.clone(),
+        ));
         let task = AsyncMutex::new(Some(task));
         Arc::new(Self {
             client,
@@ -524,6 +533,7 @@ impl Session {
             activity,
             sync,
             hurry,
+            told,
             set_up,
             unfinished,
             task,
@@ -552,6 +562,13 @@ impl Session {
     pub async fn set_up(&self) {
         // Without a sender nothing is being prepared any more.
         let _ = self.set_up.clone().wait_for(|done| *done).await;
+    }
+
+    /// Waits until the news that the first sync brought has been told. Whoever listens from then on
+    /// hears only of what came later.
+    pub async fn told(&self) {
+        // Without a sender the sync has ended, and tells nothing any more.
+        let _ = self.told.clone().wait_for(|done| *done).await;
     }
 
     /// Whether `ready` has nothing left to wait for.
@@ -952,11 +969,15 @@ async fn keep_synced(
     client: Client,
     mut relay: Relay,
     state: watch::Sender<Sync>,
+    told: watch::Sender<bool>,
     hurry: Arc<Notify>,
     set_up: watch::Receiver<bool>,
 ) {
-    // On a new device the first sync brings old messages, which are history rather than news.
-    let mut news = has_synced_before(&client).await;
+    let synced = client.state_store().get_custom_value(SYNCED).await.ok().flatten();
+    // On a new device the first sync brings old messages, which are history rather than news. So
+    // does one that starts over, perhaps in the process before this one.
+    let mut news = synced.as_deref() == Some(WHOLE);
+    let mut starting_over = synced.is_some() && !news;
     prepare(&client, news, set_up).await;
     let mut first = true;
     let mut pause = Duration::from_secs(1);
@@ -974,13 +995,15 @@ async fn keep_synced(
                     relay.note(&client, rooms).await;
                 }
                 pause = Duration::from_secs(1);
-                // Looked up before `Ready`, so that a `wait` that begins with it is not handed
-                // what came before.
                 let tell = relay.listening(news);
                 // A returning account knows its rooms; a new one waits until all have arrived.
                 if complete || news {
-                    if first {
-                        remember_synced(&client).await;
+                    if first || starting_over {
+                        remember(&client, WHOLE).await;
+                    }
+                    if std::mem::take(&mut starting_over) {
+                        // Once more, for what came since the first time and was not told either.
+                        let _ = relay.events.send(Arc::new(json!({ "type": "gap" })));
                     }
                     first = false;
                     news = true;
@@ -992,6 +1015,9 @@ async fn keep_synced(
                         relay.tell(&client, rooms).await;
                     }
                 }
+                if !first {
+                    told.send_replace(true);
+                }
             }
             Err(error) => {
                 // A round that failed may have taken events with it.
@@ -999,7 +1025,10 @@ async fn keep_synced(
                 if error.message.contains("M_UNKNOWN_POS") {
                     // The server forgot this sync and starts over: with rooms we know, so nothing
                     // of what comes now is news, and what was missed is for the reader to fetch.
+                    // Written down, because the next process may have to finish it.
                     news = false;
+                    starting_over = true;
+                    remember(&client, STARTING_OVER).await;
                     source.start_over();
                     let _ = relay.events.send(Arc::new(json!({ "type": "gap" })));
                     continue;
@@ -1022,14 +1051,13 @@ async fn keep_synced(
     }
 }
 
+/// Where the store says how far the sync has come: nothing on a new device, then one of the two.
 const SYNCED: &[u8] = b"vena.synced";
+const WHOLE: &[u8] = b"1";
+const STARTING_OVER: &[u8] = b"again";
 
-async fn remember_synced(client: &Client) {
-    let _ = client.state_store().set_custom_value_no_read(SYNCED, b"1".to_vec()).await;
-}
-
-async fn has_synced_before(client: &Client) -> bool {
-    matches!(client.state_store().get_custom_value(SYNCED).await, Ok(Some(_)))
+async fn remember(client: &Client, how_far: &[u8]) {
+    let _ = client.state_store().set_custom_value_no_read(SYNCED, how_far.to_vec()).await;
 }
 
 async fn publish(

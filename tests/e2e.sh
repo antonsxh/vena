@@ -57,6 +57,8 @@ groups=(
     "packs"
     "serve serve_limits"
     "serve_many"
+    "serve_start"
+    "starting_over"
 )
 # A test in no group would never run, and nobody would notice.
 missing=$(comm -23 <(sed -n 's/^def test_\([a-z0-9_]*\).*/\1/p' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))
@@ -81,7 +83,7 @@ pids=()
 for i in "${!groups[@]}"; do
     url=http://localhost:$((port + i % 2))
     # shellcheck disable=SC2086
-    tests/e2e.py "$url" "@g${i}1:localhost" pw "@g${i}2:localhost" pw ${groups[$i]} >"$work/$i.log" 2>&1 &
+    SYNAPSE_DB=$work/hs$((i % 2))/homeserver.db tests/e2e.py "$url" "@g${i}1:localhost" pw "@g${i}2:localhost" pw ${groups[$i]} >"$work/$i.log" 2>&1 &
     pids+=($!)
 done
 status=0

@@ -5,7 +5,7 @@
 
 Two throwaway accounts on a throwaway server: the tests create rooms and never tidy them up.
 """
-import html, http.client, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import html, http.client, json, os, pty, re, select, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1170,6 +1170,95 @@ def test_serve_many(a, b, room):
         assert api.stop() == 0 and time.time() - started < 10
         status, data = last.result()
         assert (status, data["error"]["code"]) == (503, "busy"), (status, data)
+
+
+def test_serve_start(a, b, room):
+    """Messages that came while nothing ran are news to a stream, but no answer to a new `wait`."""
+    b.ok("messages", room)
+    for turn in range(3):
+        old = [f"missed {turn} {i}" for i in range(8)]
+        for text in old:
+            a.ok("send", room, text)
+        api = Api(b)
+        c, events = api.events()
+        with ThreadPoolExecutor() as pool:
+            waiting = pool.submit(api.do, "wait", room=room, timeout=30)
+            told = [next(events) for _ in old]
+            assert [e["message"]["body"] for e in told] == old, told
+            time.sleep(1)
+            assert not waiting.done(), f"answered with what came before: {waiting.result()}"
+            a.ok("send", room, "the answer")
+            assert waiting.result()[1]["message"]["body"] == "the answer"
+        c.close()
+        assert api.stop() == 0
+
+
+def forget_sync(account):
+    """Makes the homeserver forget how far the account's sync is, as it does with old ones."""
+    if "SYNAPSE_DB" not in os.environ:
+        raise Skip("needs the database of the homeserver, as tests/e2e.sh sets up")
+    db = sqlite3.connect(os.environ["SYNAPSE_DB"], timeout=30)
+    with db:
+        mine = "(SELECT connection_key FROM sliding_sync_connections WHERE user_id = ?)"
+        db.execute(f"DELETE FROM sliding_sync_connection_positions WHERE connection_key IN {mine}", (account.user,))
+        assert db.execute("DELETE FROM sliding_sync_connections WHERE user_id = ?", (account.user,)).rowcount
+    db.close()
+
+
+def test_starting_over(a, b, room):
+    """The server forgets the sync: whoever reads again at each `gap` misses nothing, and nothing old is news."""
+    # More rooms than one round brings.
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: b.api("POST", "createRoom", {"name": f"r{i}"}), range(70)))
+    b.ok("rooms")
+    api = Api(b)
+    assert api.do("status")[0] == 200
+    c, events = api.events()
+    a.ok("send", room, "before")
+    assert next(events)["message"]["body"] == "before"
+    forget_sync(b)
+    sender = Mcp(a)
+    def talk():
+        for i in range(60):
+            sender.data(sender.tool("send", room=room, body=f"n{i}"))
+            time.sleep(0.05)
+    told, read, gaps = [], set(), 0
+    with ThreadPoolExecutor() as pool:
+        talking = pool.submit(talk)
+        while "n59" not in told and "n59" not in read:
+            event = next(events)
+            if event["type"] == "gap" and "room_id" not in event:
+                gaps += 1
+                read |= {m["body"] for m in api.do("messages", room=room, limit=100)[1]["messages"]}
+            elif event["type"] == "message":
+                told.append(event["message"]["body"])
+        talking.result()
+    missed = [f"n{i}" for i in range(60) if f"n{i}" not in read and f"n{i}" not in told]
+    assert gaps == 2 and not missed and len(told) == len(set(told)), (gaps, missed, told)
+
+    # The process ends before it is through. The next one finishes that.
+    forget_sync(b)
+    sender.data(sender.tool("send", room=room, body="history"))
+    while next(events)["type"] != "gap":
+        pass
+    api.p.kill()
+    api.p.wait()
+    c.close()
+    api = Api(b)
+    c, events = api.events()
+    assert api.do("status")[0] == 200
+    time.sleep(1)
+    sender.data(sender.tool("send", room=room, body="fresh"))
+    seen = []
+    while "fresh" not in seen:
+        event = next(events)
+        if event["type"] == "message":
+            seen.append(event["message"]["body"])
+    assert seen == ["fresh"], seen
+    c.close()
+    assert api.stop() == 0
+    sender.p.kill()
+    sender.p.wait()
 
 
 def test_serve_limits(a, b, room):

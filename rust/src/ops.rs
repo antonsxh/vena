@@ -1560,6 +1560,15 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
         mention: args.flag("mention"),
     };
     let seconds = args.args["timeout"].as_u64().unwrap_or(45).clamp(1, 3600);
+    // What arrived before this process started is no answer to a question asked now. It may still be
+    // on its way to those who follow all events.
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let late = || OpError::new("timeout", format!("no matching message within {seconds} s"));
+    let mut closing = host.closing.subscribe();
+    tokio::select! {
+        told = tokio::time::timeout_at(deadline, s.told()) => told.map_err(|_| late())?,
+        _ = closing.wait_for(|closing| *closing) => return Err(OpError::closing()),
+    }
     // Subscribe before looking back, so that nothing falls between the two.
     let mut events = host.events.subscribe();
     let mut left_out = 0;
@@ -1587,8 +1596,6 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
             );
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut closing = host.closing.subscribe();
     loop {
         let next = tokio::select! {
             next = tokio::time::timeout_at(deadline, events.recv()) => next,
@@ -1601,11 +1608,9 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
                 return Err(OpError::closing());
             }
             Err(_) => {
-                let error =
-                    OpError::new("timeout", format!("no matching message within {seconds} s"));
                 return Err(match left_out {
-                    0 => error,
-                    n => error.hint(format!("{n} messages of unverified senders were left out")),
+                    0 => late(),
+                    n => late().hint(format!("{n} messages of unverified senders were left out")),
                 });
             }
         };
