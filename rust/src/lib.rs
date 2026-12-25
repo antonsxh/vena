@@ -3,6 +3,7 @@
 //! `vena_call` and `vena_next` leave their JSON in a buffer of the calling thread and return its
 //! length; `vena_take` copies it out. No memory changes hands, so there is nothing to free.
 
+mod ahead;
 mod error;
 mod host;
 mod opened;

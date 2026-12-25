@@ -5,6 +5,7 @@
 //! folder files may be read from or written to.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -138,6 +139,12 @@ impl<'a> Args<'a> {
 
     fn limit(&self, default: u64) -> u64 {
         self.args["limit"].as_u64().unwrap_or(default).clamp(1, MAX_LIMIT)
+    }
+
+    /// How many messages the terminal client wants of the room it expects to open. It is no option
+    /// of commands or tools, and a host that does not know it loses nothing.
+    fn ahead(&self) -> Option<u64> {
+        self.args["ahead"].as_u64().map(|limit| limit.clamp(1, MAX_LIMIT))
     }
 
     pub fn list(&self, key: &str) -> Vec<&'a str> {
@@ -400,8 +407,20 @@ pub async fn run(host: &Arc<Host>, request: &Value) -> OpResult {
     }
     let session = host.session().await?;
     let s = &*session;
+    // Beside the first sync. `rooms` puts it right should the sync change which room comes first.
+    if op == "rooms"
+        && !s.is_ready()
+        && let Some(limit) = args.ahead()
+        && let Some(room) = guess(s, args.policy)
+    {
+        s.prefetch(room, limit);
+    }
     let early = async { Ok(if op == "messages" { early_page(s, &args).await } else { None }) };
     let ((), early) = tokio::try_join!(s.ready(), early)?;
+    // These go by what the SDK knows of the recovery key, which it may still be asking about.
+    if matches!(op, "recover" | "create_recovery") {
+        s.set_up().await;
+    }
     match op {
         "rooms" => rooms(s, &args).await,
         "room" => room(s, &args).await,
@@ -558,6 +577,7 @@ async fn status(host: &Arc<Host>) -> OpResult {
     };
     // A network failure is part of the answer here, not a reason to give none.
     let sync_error = session.ready().await.err();
+    session.set_up().await;
     let encryption = session.client.encryption();
     let verified = match encryption.get_own_device().await {
         Ok(Some(device)) => device.is_cross_signed_by_owner(),
@@ -773,6 +793,34 @@ async fn summary(s: &Session, room: &Room) -> Value {
     })
 }
 
+/// Where a room stands in the list: invitations first, then rooms with news, and among those the
+/// one spoken in last.
+fn order(invited: bool, unread: u64, last_active: u64, name: &str) -> impl Ord + use<> {
+    (!invited, unread == 0, Reverse(last_active), name.to_lowercase())
+}
+
+/// Of the joined rooms, each with what is unread, when it was last spoken in and its name, the one
+/// that the list shows first.
+fn first_listed<T>(rooms: impl Iterator<Item = (T, u64, u64, String)>) -> Option<T> {
+    let first = rooms.min_by_key(|(_, unread, active, name)| order(false, *unread, *active, name));
+    first.map(|(room, ..)| room)
+}
+
+/// The room most likely to be opened, by what is stored here.
+fn guess(s: &Session, policy: &Value) -> Option<Room> {
+    let rooms = s
+        .client
+        .joined_rooms()
+        .into_iter()
+        .filter(|room| !room.is_space() && room_allowed(policy, room.room_id().as_str()));
+    first_listed(rooms.map(|room| {
+        let unread = unread(&room).0;
+        let active = s.last_active(room.room_id().as_str());
+        let name = room.cached_display_name().map(|name| name.to_string()).unwrap_or_default();
+        (room, unread, active, name)
+    }))
+}
+
 async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
     let filter = args.str("filter").map(str::to_lowercase);
     let mut found = Vec::new();
@@ -802,17 +850,18 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
             found.push(summary);
         }
     }
-    let key = |room: &Value| {
+    found.sort_by_cached_key(|room| {
         let number = |key: &str| room[key].as_u64().unwrap_or(0);
-        let name = room["name"].as_str().unwrap_or("").to_lowercase();
-        (
-            room["state"] != "invited",
-            number("unread") == 0,
-            std::cmp::Reverse(number("last_active")),
-            name,
-        )
-    };
-    found.sort_by_key(key);
+        let name = room["name"].as_str().unwrap_or("");
+        order(room["state"] == "invited", number("unread"), number("last_active"), name)
+    });
+    if let Some(limit) = args.ahead() {
+        let joined = |r: &&Value| r["state"] == "joined" && r["space"] == json!(false);
+        let id = found.iter().find(joined).and_then(|room| room["room_id"].as_str());
+        if let Some(room) = id.and_then(|id| resolve(s, args.policy, id).ok()) {
+            s.prefetch(room, limit);
+        }
+    }
     let total = found.len();
     found.truncate(args.limit(100) as usize);
     Ok(json!({ "rooms": found, "total": total }))
@@ -1296,9 +1345,9 @@ async fn fetch(room: &Room, id: &EventId, policy: &Value) -> Result<Value, OpErr
 }
 
 /// A page of the history of a room, newest first, as the server has it.
-type Page = get_message_events::v3::Response;
+pub type Page = get_message_events::v3::Response;
 
-async fn page(room: &Room, limit: u64, from: Option<String>) -> matrix_sdk::HttpResult<Page> {
+pub async fn page(room: &Room, limit: u64, from: Option<String>) -> matrix_sdk::HttpResult<Page> {
     let mut request = get_message_events::v3::Request::backward(room.room_id().to_owned());
     request.from = from;
     request.limit = UInt::try_from(limit.max(20)).unwrap_or_default();
@@ -1306,14 +1355,16 @@ async fn page(room: &Room, limit: u64, from: Option<String>) -> matrix_sdk::Http
 }
 
 /// What `messages` asks the server first, asked while a process that has just started still syncs.
-/// It is opened only after that, with the keys the sync brought. Whatever does not work out here is
-/// left to `messages`, which looks for the room again and reports what is wrong.
+/// What the keys here can open is opened right away, the rest after the sync, with the keys it
+/// brought. Whatever does not work out here is left to `messages`, which looks for the room again
+/// and reports what is wrong.
 async fn early_page(s: &Session, args: &Args<'_>) -> Option<(OwnedRoomId, Page)> {
     if s.is_ready() || args.str("thread").is_some() {
         return None;
     }
     let room = args.room(s).ok()?;
     let page = page(&room, args.limit(30), args.str("before").map(ToOwned::to_owned)).await.ok()?;
+    s.reader.warm(&room, &page.chunk).await;
     Some((room.room_id().to_owned(), page))
 }
 
@@ -1389,7 +1440,14 @@ async fn messages(s: &Session, args: &Args<'_>, early: Option<(OwnedRoomId, Page
         }
         None => {
             let before = args.str("before");
-            let early = early.filter(|(id, _)| id == room.room_id()).map(|(_, page)| page);
+            let early = match early.filter(|(id, _)| id == room.room_id()) {
+                Some((_, page)) => Some(page),
+                // Judged and sifted below like any page, as of now.
+                None if args.flag("ahead") && before.is_none() => {
+                    s.ahead.take(room.room_id(), limit).await
+                }
+                None => None,
+            };
             history(s, &room, limit, before, early, args.policy, &mut left_out).await?
         }
     };
@@ -1917,6 +1975,18 @@ async fn set_room(s: &Session, args: &Args<'_>) -> OpResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_room_guessed_is_the_one_listed_first() {
+        let guess = |rooms: &[(&'static str, u64, u64)]| {
+            first_listed(rooms.iter().map(|&(name, unread, at)| (name, unread, at, name.into())))
+        };
+        assert_eq!(guess(&[]), None);
+        assert_eq!(guess(&[("a", 0, 9), ("b", 1, 1)]), Some("b"), "news come first");
+        assert_eq!(guess(&[("a", 1, 1), ("b", 2, 5)]), Some("b"), "then the latest");
+        assert_eq!(guess(&[("b", 0, 5), ("A", 0, 5)]), Some("A"), "then the name");
+        assert!(order(true, 0, 0, "z") < order(false, 9, 9, "a"), "invitations lead the list");
+    }
 
     #[test]
     fn a_remote_file_name_cannot_leave_the_folder() {

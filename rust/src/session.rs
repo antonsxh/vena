@@ -5,12 +5,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use futures_util::StreamExt;
 use matrix_sdk::{
-    AuthSession, Client, Room, RoomState, SqliteStoreConfig,
+    AuthSession, Client, Room, RoomState, SqliteCryptoStore, SqliteEventCacheStore,
+    SqliteMediaStore, SqliteStateStore, SqliteStoreConfig,
     authentication::{
         matrix::MatrixSession,
         oauth::{
@@ -18,17 +19,18 @@ use matrix_sdk::{
             registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
         },
     },
-    config::{RequestConfig, SyncSettings},
+    config::{RequestConfig, StoreConfig, SyncSettings},
     cross_process_lock::CrossProcessLockConfig,
     deserialized_responses::TimelineEvent,
-    encryption::{BackupDownloadStrategy, EncryptionSettings},
+    encryption::{BackupDownloadStrategy, EncryptionSettings, backups::BackupState},
+    reqwest,
     ruma::{
         api::client::{
             discovery::get_authorization_server_metadata::v1::{
                 AuthorizationServerMetadata, GrantType,
             },
             filter::FilterDefinition,
-            sync::sync_events::v3::Filter,
+            sync::sync_events::{msc4186::request::Typing, v3::Filter},
         },
         events::StateEventType,
         push::Action,
@@ -46,11 +48,12 @@ use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, broadcast, watch},
+    sync::{Mutex as AsyncMutex, Notify, broadcast, watch},
     time::{sleep, timeout},
 };
 
 use crate::{
+    ahead::Ahead,
     error::{OpError, chain},
     opened::Reader,
     packs::ROOM_PACKS,
@@ -66,6 +69,13 @@ const LONG_POLL: Duration = Duration::from_secs(30);
 /// at once, and with its default of four for each processor every lookup opened a new connection,
 /// which costs far more than waiting for one that is open.
 const CONNECTIONS: usize = 4;
+/// How long the server has to answer a request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The file in a store folder whose age says when its databases were optimised last.
+const OPTIMIZED: &str = "optimized";
+const OPTIMIZE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How many rooms a new device asks for with each round of the room list.
+const ROOMS_A_ROUND: u32 = 50;
 
 /// What is kept between runs, in `session.json`, readable by the user only.
 #[derive(Serialize, Deserialize, Clone)]
@@ -127,12 +137,19 @@ pub struct Session {
     pub me: String,
     pub share_with_all: bool,
     pub flows: Flows,
-    pub reader: Reader,
+    pub reader: Arc<Reader>,
+    /// The page of the room that is likely to be opened next.
+    pub ahead: Arc<Ahead>,
     activity: Activity,
     sync: watch::Receiver<Sync>,
     /// Ends the wait of the sync, see `Source::next`.
     hurry: Arc<Notify>,
-    task: tokio::task::JoinHandle<()>,
+    /// Turns true when the SDK has prepared the encryption.
+    set_up: watch::Receiver<bool>,
+    /// Held by the sync from the first news it passes on in a round until that round ends.
+    unfinished: Arc<AsyncMutex<()>>,
+    /// The sync, until it is stopped.
+    task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// When something was last said in each room. The SDK knows it only with sliding sync.
@@ -221,17 +238,73 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(temporary, path)
 }
 
+/// Whether the databases are due for `PRAGMA optimize`, by when they had it last. A time that is
+/// not known, or still to come, says nothing.
+fn optimize_due(last: Option<SystemTime>, now: SystemTime) -> bool {
+    last.and_then(|last| now.duration_since(last).ok()).is_none_or(|age| age >= OPTIMIZE_EVERY)
+}
+
+/// The databases, opened as the SDK's builder would. They are opened here because the SDK would
+/// optimise them every time, which is a waste for a process that lives a fraction of a second. The
+/// one for the encryption is returned beside them, for the `Reader`.
+async fn open_stores(
+    path: &Path,
+    key: &[u8; 32],
+) -> Result<(StoreConfig, SqliteCryptoStore), OpError> {
+    let marker = path.join(OPTIMIZED);
+    let last = std::fs::metadata(&marker).and_then(|marker| marker.modified()).ok();
+    let optimize = optimize_due(last, SystemTime::now());
+    let config =
+        SqliteStoreConfig::new(path).key(Some(key)).pool_max_size(CONNECTIONS).optimize(optimize);
+    let (state, event_cache, media, crypto) = tokio::try_join!(
+        SqliteStateStore::open_with_config(&config),
+        SqliteEventCacheStore::open_with_config(&config),
+        SqliteMediaStore::open_with_config(&config),
+        SqliteCryptoStore::open_with_config(&config),
+    )
+    .map_err(|e| OpError::new("internal", format!("cannot open the databases: {}", chain(&e))))?;
+    if optimize {
+        // Writing is what gives the file a new time. Without it the next opening optimises again.
+        let _ = std::fs::write(marker, b"\n");
+    }
+    let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+        .state_store(state)
+        .event_cache_store(event_cache)
+        .media_store(media)
+        .crypto_store(crypto.clone());
+    Ok((config, crypto))
+}
+
+/// The HTTP client as the SDK would make it. Making it reads all certificates of the system, which
+/// takes a while, so `build` does that beside opening the stores and not after.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("vena/", env!("CARGO_PKG_VERSION")))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+}
+
 async fn build(
     homeserver: &str,
     store: &Path,
     store_key: &str,
     sync: VersionBuilder,
     share_with_all: bool,
-) -> Result<Client, OpError> {
+) -> Result<(Client, SqliteCryptoStore), OpError> {
     // A key and not a passphrase: stretching one took over a second in every process.
     let key = from_hex(store_key)
         .ok_or_else(|| OpError::new("internal", "the database key in session.json is damaged"))?;
-    let store = SqliteStoreConfig::new(store).key(Some(&key)).pool_max_size(CONNECTIONS);
+    let unreachable = |e: &dyn std::error::Error| {
+        OpError::new("network", format!("cannot reach {homeserver}: {}", chain(e)))
+    };
+    let http = tokio::task::spawn_blocking(http_client);
+    let (stores, keys) = open_stores(store, &key).await?;
+    let http = http.await.map_err(|e| OpError::new("internal", e.to_string()))?;
+    let http = http.map_err(|e| unreachable(&e))?;
     let builder = Client::builder();
     // A URL is taken as it is; a bare server name goes through .well-known discovery.
     let builder = if homeserver.contains("://") {
@@ -239,13 +312,13 @@ async fn build(
     } else {
         builder.server_name_or_homeserver_url(homeserver)
     };
-    builder
-        .sqlite_store_with_config_and_cache_path(store, None::<&Path>)
+    let client = builder
+        .store_config(stores)
         // The lock of `Host` keeps other processes out. The SDK would guard against them as well, by
         // writing to the database, and waiting for the disk, at every use of what it caches.
         .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
-        .user_agent(concat!("vena/", env!("CARGO_PKG_VERSION")))
-        .request_config(RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3))
+        .http_client(http)
+        .request_config(RequestConfig::new().timeout(REQUEST_TIMEOUT).retry_limit(3))
         .sliding_sync_version_builder(sync)
         .handle_refresh_tokens()
         .with_room_key_recipient_strategy(if share_with_all {
@@ -260,7 +333,8 @@ async fn build(
         })
         .build()
         .await
-        .map_err(|e| OpError::new("network", format!("cannot reach {homeserver}: {}", chain(&e))))
+        .map_err(|e| unreachable(&e))?;
+    Ok((client, keys))
 }
 
 fn session_file(data_dir: &Path) -> PathBuf {
@@ -289,7 +363,7 @@ impl Session {
         let Some(saved) = saved else { return Ok(None) };
         let sync = if saved.sliding { VersionBuilder::Unstable } else { VersionBuilder::None };
         let store = data_dir.join(&saved.store);
-        let client =
+        let (client, keys) =
             build(&saved.homeserver, &store, &saved.store_key, sync, saved.share_with_all).await?;
         keep_tokens(&client, data_dir)?;
         if let Some(session) = saved.oauth {
@@ -299,7 +373,7 @@ impl Session {
         } else {
             return Err(OpError::new("internal", "session.json holds no session"));
         }
-        Ok(Some(Self::run(client, saved.share_with_all, events)))
+        Ok(Some(Self::run(client, keys, saved.share_with_all, events).await))
     }
 
     pub async fn login(
@@ -316,8 +390,9 @@ impl Session {
         let folder = data_dir.join(&store);
         let result = async {
             let discover = if classic { VersionBuilder::None } else { VersionBuilder::Discover };
-            let client = match build(homeserver, &folder, &store_key, discover, false).await {
-                Ok(client) => client,
+            let (client, keys) = match build(homeserver, &folder, &store_key, discover, false).await
+            {
+                Ok(built) => built,
                 // Not every server has it, and the classic sync works everywhere.
                 Err(_) => {
                     build(homeserver, &folder, &store_key, VersionBuilder::None, false).await?
@@ -364,11 +439,11 @@ impl Session {
             }
             saved.write(data_dir)?;
             keep_tokens(&client, data_dir)?;
-            Ok(client)
+            Ok((client, keys))
         }
         .await;
         match result {
-            Ok(client) => Ok(Self::run(client, false, events)),
+            Ok((client, keys)) => Ok(Self::run(client, keys, false, events).await),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&folder);
                 Err(error)
@@ -405,26 +480,54 @@ impl Session {
         saved.write(data_dir)
     }
 
-    fn run(
+    async fn run(
         client: Client,
+        keys: SqliteCryptoStore,
         share_with_all: bool,
         events: broadcast::Sender<Arc<Value>>,
     ) -> Arc<Self> {
         let (state, sync) = watch::channel(Sync::Starting);
         let me = client.user_id().map(ToString::to_string).unwrap_or_default();
         let activity = Activity::default();
+        // Before the sync starts: the order of the rooms is needed while it runs.
+        activity.load(&client).await;
         let flows = Flows::new(&client, events.clone());
-        let reader = Reader::default();
+        let reader = Arc::new(Reader::new(keys));
+        let ahead = Arc::new(Ahead::default());
         let hurry = Arc::new(Notify::new());
-        let task = tokio::spawn(keep_synced(
-            client.clone(),
-            me.clone(),
-            activity.clone(),
-            state,
+        // Only one caller can wait for the SDK itself, so this one does and tells all others.
+        let (prepared, set_up) = watch::channel(false);
+        let waiting = client.clone();
+        tokio::spawn(async move {
+            waiting.encryption().wait_for_e2ee_initialization_tasks().await;
+            prepared.send_replace(true);
+        });
+        let unfinished = Arc::new(AsyncMutex::new(()));
+        let relay = Relay {
+            me: me.clone(),
             events,
-            hurry.clone(),
-        ));
-        Arc::new(Self { client, me, share_with_all, flows, reader, activity, sync, hurry, task })
+            activity: activity.clone(),
+            ahead: ahead.clone(),
+            announced: HashSet::new(),
+            unfinished: unfinished.clone(),
+        };
+        let task =
+            tokio::spawn(keep_synced(client.clone(), relay, state, hurry.clone(), set_up.clone()));
+        let task = AsyncMutex::new(Some(task));
+        Arc::new(Self {
+            client,
+            me,
+            share_with_all,
+            flows,
+            reader,
+            ahead,
+            activity,
+            sync,
+            hurry,
+            set_up,
+            unfinished,
+            task,
+        })
     }
 
     /// When the last message was sent in a room, in ms since 1970; 0 when not known.
@@ -435,16 +538,20 @@ impl Session {
 
     /// Waits until the state reflects the server. A failing first sync is reported, not waited out.
     pub async fn ready(&self) -> Result<(), OpError> {
-        let mut sync = self.sync.clone();
-        let state = timeout(FIRST_SYNC, sync.wait_for(|s| !matches!(s, Sync::Starting))).await;
-        match state {
-            Ok(Ok(state)) => match &*state {
-                Sync::Failed(error) => Err(error.clone()),
-                _ => Ok(()),
-            },
-            Ok(Err(_)) => Err(OpError::closing()),
-            Err(_) => Err(OpError::new("timeout", "the first sync has not finished yet")),
-        }
+        first_sync(self.sync.clone()).await
+    }
+
+    /// Asks for the latest page of `room` before anyone opens it, see `Ahead`.
+    pub fn prefetch(&self, room: Room, limit: u64) {
+        let ready = first_sync(self.sync.clone());
+        self.ahead.start(room, limit, self.reader.clone(), ready);
+    }
+
+    /// Waits until the SDK has prepared the encryption, which can take longer than `ready`. What it
+    /// knows of the recovery key is only right after this.
+    pub async fn set_up(&self) {
+        // Without a sender nothing is being prepared any more.
+        let _ = self.set_up.clone().wait_for(|done| *done).await;
     }
 
     /// Whether `ready` has nothing left to wait for.
@@ -470,14 +577,35 @@ impl Session {
     }
 
     pub async fn stop(&self) {
-        self.task.abort();
-        // Let the aborted sync let go of the stores.
-        for _ in 0..100 {
-            if self.task.is_finished() {
-                break;
+        // Held to the end, so that a second call does not return before the first is done.
+        let mut task = self.task.lock().await;
+        // Aborted and not waited for: nobody is going to read its page.
+        self.ahead.close();
+        // What was passed on in this round must not come again in the next process, which it would
+        // if the sync did not get to write down how far it is.
+        let _whole = timeout(Duration::from_secs(1), self.unfinished.lock()).await;
+        let _ = timeout(Duration::from_secs(1), async {
+            if let Some(task) = task.take() {
+                task.abort();
+                // Let the aborted sync let go of the stores.
+                let _ = task.await;
             }
-            sleep(Duration::from_millis(10)).await;
-        }
+            // The SDK's preparations cannot be aborted, and hold the stores until they end.
+            self.set_up().await;
+        })
+        .await;
+    }
+}
+
+async fn first_sync(mut sync: watch::Receiver<Sync>) -> Result<(), OpError> {
+    let state = timeout(FIRST_SYNC, sync.wait_for(|s| !matches!(s, Sync::Starting))).await;
+    match state {
+        Ok(Ok(state)) => match &*state {
+            Sync::Failed(error) => Err(error.clone()),
+            _ => Ok(()),
+        },
+        Ok(Err(_)) => Err(OpError::closing()),
+        Err(_) => Err(OpError::new("timeout", "the first sync has not finished yet")),
     }
 }
 
@@ -625,21 +753,43 @@ const STATE: &[(StateEventType, &str)] = &[
     (StateEventType::RoomMember, "$ME"),
 ];
 
+fn no_typing() -> Typing {
+    let mut typing = Typing::default();
+    typing.enabled = Some(false);
+    typing
+}
+
+/// How many rooms each round of the room list adds. A device that has synced before asks for all
+/// it knows at once: the server remembers what it sent and answers with what changed, so more
+/// rounds would only be more waiting. The extra ones are for rooms joined since.
+fn batch_size(synced_before: bool, known_rooms: usize) -> u32 {
+    if !synced_before {
+        return ROOMS_A_ROUND;
+    }
+    u32::try_from(known_rooms).unwrap_or(u32::MAX).saturating_add(ROOMS_A_ROUND)
+}
+
 impl Source {
-    async fn new(client: &Client) -> Result<Self, OpError> {
+    async fn new(client: &Client, synced_before: bool) -> Result<Self, OpError> {
         if matches!(client.sliding_sync_version(), Version::None) {
             return Ok(Self::Classic);
         }
         let state = STATE.iter().map(|(kind, key)| (kind.clone(), (*key).to_owned()));
         let packs = ROOM_PACKS.map(|kind| (StateEventType::from(kind), "*".to_owned()));
         let list = SlidingSyncList::builder("all")
-            .sync_mode(SlidingSyncMode::new_growing(50))
+            .sync_mode(SlidingSyncMode::new_growing(batch_size(
+                synced_before,
+                client.rooms().len(),
+            )))
             .timeline_limit(20)
             .required_state(state.chain(packs).collect());
         let updates = client.subscribe_to_all_room_updates();
         let sync = client
             .sliding_sync("vena")
             .map_err(|e| OpError::new("internal", e.to_string()))?
+            // Vena shows nobody typing, and every key somebody pressed in any room would end the
+            // wait for news. Said first: what is set already, `with_all_extensions` leaves alone.
+            .with_typing_extension(no_typing())
             .with_all_extensions()
             // The next process goes on where this one stopped.
             .share_pos()
@@ -652,13 +802,26 @@ impl Source {
         Ok(Self::Sliding { sync: Box::new(sync), updates, all })
     }
 
+    /// For a server that forgot the sync and sends every room again: in small rounds, because all
+    /// rooms in one answer may take longer than a request is given.
+    fn start_over(&self) {
+        if let Self::Sliding { all, .. } = self {
+            all.set_sync_mode(SlidingSyncMode::new_growing(ROOMS_A_ROUND));
+        }
+    }
+
     /// One round: what changed, and whether everything is there now. `hurry` replaces a request
     /// that waits for news by a new one, which first sends what the encryption has to ask or tell.
+    ///
+    /// But for the first round, the SDK's updates are passed on as soon as it gives them out, while
+    /// the round goes on. What is returned is what has not been: the caller notes and tells it.
     async fn next(
         &mut self,
         client: &Client,
         first: bool,
+        news: bool,
         hurry: &Notify,
+        relay: &mut Relay,
     ) -> Result<(Vec<RoomUpdates>, bool), OpError> {
         match self {
             Self::Classic => {
@@ -670,7 +833,10 @@ impl Source {
             }
             Self::Sliding { sync, updates, all } => {
                 let mut changed = Vec::new();
+                let mut unfinished = None;
                 {
+                    // The SDK takes an answer in on a task of its own, so that goes on while an
+                    // update is passed on here and the stream is not looked at.
                     let mut rounds = std::pin::pin!(sync.sync());
                     let mut replaced = false;
                     loop {
@@ -680,12 +846,25 @@ impl Source {
                                 round.ok_or_else(OpError::closing)??;
                                 break;
                             }
-                            // The answer to the replaced request, if it was there already: the SDK
-                            // finishes taking it in. It must not wait for the end of this round.
-                            Ok(update) = updates.recv(), if replaced => {
-                                changed.push(update);
-                                break;
-                            }
+                            // The first round keeps its updates until it has ended, but for the
+                            // answer to a replaced request, if that was there already: the SDK
+                            // finishes taking it in, and it must not wait for the new request.
+                            update = updates.recv(), if !first || replaced => match update {
+                                Ok(update) if first => {
+                                    changed.push(update);
+                                    break;
+                                }
+                                Ok(update) => {
+                                    if unfinished.is_none() {
+                                        unfinished = Some(relay.unfinished.clone().lock_owned().await);
+                                    }
+                                    relay.note(client, &update).await;
+                                    if relay.listening(news) {
+                                        relay.tell(client, &update).await;
+                                    }
+                                }
+                                Err(_) => relay.ahead.distrust(),
+                            },
                             // Without an answer nothing is lost: the new request asks from the
                             // same position on.
                             _ = hurry.notified() => {
@@ -698,7 +877,7 @@ impl Source {
                 loop {
                     match updates.try_recv() {
                         Ok(update) => changed.push(update),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => relay.ahead.distrust(),
                         Err(_) => break,
                     }
                 }
@@ -708,22 +887,80 @@ impl Source {
     }
 }
 
+/// Waits for what the SDK prepares of the encryption, as far as the first sync needs it. It also
+/// asks the server about the recovery key, a round trip of its own. That has to come first while
+/// this device may still be sent secrets, so that somebody listens for them. A device that has
+/// synced before, holds the keys that sign devices and has its backup on needs none, and syncs
+/// beside the rest.
+async fn prepare(client: &Client, synced_before: bool, mut set_up: watch::Receiver<bool>) {
+    let status = client.encryption().cross_signing_status().await;
+    let complete = synced_before && status.is_some_and(|status| status.is_complete());
+    let mut backups = client.encryption().backups().state_stream();
+    // The SDK turns the backup on from the stored key, before it asks the server anything. Old
+    // messages need that, so it is waited for and not only looked for.
+    let backup_on = async {
+        while let Some(state) = backups.next().await {
+            if matches!(state, Ok(BackupState::Enabled)) {
+                return;
+            }
+        }
+    };
+    let all = set_up.wait_for(|done| *done);
+    if !complete {
+        let _ = all.await;
+        return;
+    }
+    tokio::select! {
+        _ = all => {}
+        () = backup_on => {}
+    }
+}
+
+/// Takes what sync brought to those who keep count of it and to those who listen.
+struct Relay {
+    me: String,
+    events: broadcast::Sender<Arc<Value>>,
+    activity: Activity,
+    ahead: Arc<Ahead>,
+    /// The invitations already told.
+    announced: HashSet<String>,
+    /// See `Session::unfinished`.
+    unfinished: Arc<AsyncMutex<()>>,
+}
+
+impl Relay {
+    /// To be called once for every update, before any of it is told.
+    async fn note(&mut self, client: &Client, rooms: &RoomUpdates) {
+        // First of all: a page without it must not be given out from here on.
+        self.ahead.note(rooms);
+        self.activity.note(client, rooms).await;
+        forget_answered(rooms, &mut self.announced);
+    }
+
+    /// Telling asks who the senders are, which may ask the server, and is of no use without
+    /// anyone to tell or for what is not news.
+    fn listening(&self, news: bool) -> bool {
+        news && self.events.receiver_count() > 0
+    }
+
+    async fn tell(&mut self, client: &Client, rooms: &RoomUpdates) {
+        publish(client, &self.me, rooms, &self.events, &mut self.announced).await;
+    }
+}
+
 async fn keep_synced(
     client: Client,
-    me: String,
-    activity: Activity,
+    mut relay: Relay,
     state: watch::Sender<Sync>,
-    events: broadcast::Sender<Arc<Value>>,
     hurry: Arc<Notify>,
+    set_up: watch::Receiver<bool>,
 ) {
-    client.encryption().wait_for_e2ee_initialization_tasks().await;
     // On a new device the first sync brings old messages, which are history rather than news.
     let mut news = has_synced_before(&client).await;
-    activity.load(&client).await;
+    prepare(&client, news, set_up).await;
     let mut first = true;
     let mut pause = Duration::from_secs(1);
-    let mut announced_invites = HashSet::new();
-    let mut source = match Source::new(&client).await {
+    let mut source = match Source::new(&client, news).await {
         Ok(source) => source,
         Err(error) => {
             state.send_replace(Sync::Failed(error));
@@ -731,15 +968,15 @@ async fn keep_synced(
         }
     };
     loop {
-        match source.next(&client, first, &hurry).await {
+        match source.next(&client, first, news, &hurry, &mut relay).await {
             Ok((changed, complete)) => {
                 for rooms in &changed {
-                    activity.note(&client, rooms).await;
-                    if news {
-                        publish(&client, &me, rooms, &events, &mut announced_invites).await;
-                    }
+                    relay.note(&client, rooms).await;
                 }
                 pause = Duration::from_secs(1);
+                // Looked up before `Ready`, so that a `wait` that begins with it is not handed
+                // what came before.
+                let tell = relay.listening(news);
                 // A returning account knows its rooms; a new one waits until all have arrived.
                 if complete || news {
                     if first {
@@ -749,17 +986,27 @@ async fn keep_synced(
                     news = true;
                     state.send_replace(Sync::Ready);
                 }
+                // Only now: nothing that waits for the sync needs what is told here.
+                if tell {
+                    for rooms in &changed {
+                        relay.tell(&client, rooms).await;
+                    }
+                }
             }
             Err(error) => {
+                // A round that failed may have taken events with it.
+                relay.ahead.distrust();
                 if error.message.contains("M_UNKNOWN_POS") {
                     // The server forgot this sync and starts over: with rooms we know, so nothing
                     // of what comes now is news, and what was missed is for the reader to fetch.
                     news = false;
-                    let _ = events.send(Arc::new(json!({ "type": "gap" })));
+                    source.start_over();
+                    let _ = relay.events.send(Arc::new(json!({ "type": "gap" })));
                     continue;
                 }
                 let fatal = error.code == "not_logged_in";
-                let _ = events
+                let _ = relay
+                    .events
                     .send(Arc::new(json!({ "type": "sync_error", "error": error.to_json() })));
                 // A dropped connection later on does not make what we have unusable.
                 if first || fatal {
@@ -840,6 +1087,10 @@ async fn publish(
             let _ = events.send(Arc::new(event));
         }
     }
+}
+
+/// An invitation that was taken or turned down is news again when it comes once more.
+fn forget_answered(rooms: &RoomUpdates, announced: &mut HashSet<String>) {
     for room_id in rooms.left.keys().chain(rooms.joined.keys()) {
         announced.remove(room_id.as_str());
     }
@@ -880,6 +1131,35 @@ mod tests {
         assert!(has_device_codes(&server(json!({
             "grant_types_supported": grants, "device_authorization_endpoint": "https://hs/device",
         }))));
+    }
+
+    #[test]
+    fn databases_are_optimised_once_a_day() {
+        let now = SystemTime::now();
+        let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+        assert!(optimize_due(None, now));
+        assert!(!optimize_due(Some(now), now));
+        assert!(!optimize_due(Some(now - hours(23)), now));
+        assert!(optimize_due(Some(now - hours(24)), now));
+        assert!(optimize_due(Some(now + hours(1)), now));
+    }
+
+    #[test]
+    fn a_known_account_asks_for_all_its_rooms_at_once() {
+        assert_eq!(batch_size(false, 0), 50);
+        assert_eq!(batch_size(false, 300), 50);
+        assert_eq!(batch_size(true, 0), 50);
+        assert_eq!(batch_size(true, 300), 350);
+        assert_eq!(batch_size(true, usize::MAX), u32::MAX);
+    }
+
+    #[tokio::test]
+    #[ignore = "asks matrix.org, to see that the HTTP client of `build` speaks TLS"]
+    async fn https_works() {
+        let url = "https://matrix.org/_matrix/client/versions";
+        let answer = http_client().unwrap().get(url).send().await.unwrap();
+        assert!(answer.status().is_success());
+        assert!(answer.text().await.unwrap().contains("versions"));
     }
 
     #[test]

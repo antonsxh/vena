@@ -19,14 +19,15 @@ case "$(uname -s)" in
 esac
 
 blood pkg fetch
-cargo build --release --locked --manifest-path rust/Cargo.toml
+# From inside rust/, where Cargo finds .cargo/config.toml, which names the processors to build for.
+(cd rust && cargo build --release --locked)
 mkdir -p native
 cp "rust/target/release/$library" native/
 
 if [ "${1:-}" = test ]; then
     blood check
     blood test
-    cargo test --release --locked --manifest-path rust/Cargo.toml
+    (cd rust && cargo test --release --locked)
 fi
 
 blood build -o "$program"

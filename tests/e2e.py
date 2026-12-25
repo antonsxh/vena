@@ -952,9 +952,13 @@ def test_tui(a, b, room):
     a.ok("send", room, "seen in the terminal")
     s = Screen(b)
     s.until(name.split()[1])
+    # The page of this room was fetched with the list. What comes after it must be there as well.
+    a.ok("send", room, "sent before it was opened")
+    time.sleep(1)
     # Newest activity is on top, so the room is the first entry.
     s.type("\r")
     s.until("seen in the terminal")
+    s.until("sent before it was opened")
     s.type("typed by hand\r")
     s.until("typed by hand")
     got = a.ok("wait", "--room", room, "--contains", "typed by hand", "--after", a.ok("messages", room, "--limit", "20")["messages"][0]["event_id"])

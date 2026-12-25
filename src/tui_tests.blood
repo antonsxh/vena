@@ -51,6 +51,24 @@ test "a late answer does not land in another room" {
     assert c.messages.is_empty()
 }
 
+test "an answer made before a live message does not take it away" {
+    let c = chat()
+    reply(mut c, "rooms", "", ROOMS)
+    c.open_room(0)
+    c.on_event_json("{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$2", "two")}}")
+    reply(mut c, "shown", "!a", "{\"messages\":[${message("$1", "one")}]}")
+    assert c.messages.len() == 2 && c.messages[1].contains("two")
+}
+
+test "only the first list and the newest page of a room ask ahead" {
+    let c = chat()
+    assert c.outbox[2].args.contains("\"ahead\":80")
+    let _ = asked(mut c)
+    reply(mut c, "rooms", "", ROOMS)
+    c.open_room(0)
+    assert c.outbox[0].args.contains("\"ahead\":true")
+}
+
 test "live messages are appended once" {
     let c = opened()
     let event = "{\"type\":\"message\",\"room_id\":\"!a\",\"message\":${message("$2", "two")}}"

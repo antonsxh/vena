@@ -55,12 +55,15 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
-        run: cargo fmt --check --manifest-path rust/Cargo.toml
+        working-directory: rust
+        run: cargo fmt --check
       - name: Build and test
         run: ./build.sh test
       - name: Clippy
-        # In the release profile, so that it shares what is built already.
-        run: cargo clippy --release --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
+        # In the release profile and from the folder with the settings of the build, so that it
+        # shares what is built already.
+        working-directory: rust
+        run: cargo clippy --release --all-targets --locked -- -D warnings
       - name: Pack
         run: .github/scripts/pack.sh ${{ matrix.platform }}
       - name: Test the program

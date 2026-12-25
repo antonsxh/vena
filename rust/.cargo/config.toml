@@ -1,0 +1,18 @@
+# Read by Cargo when it runs in this folder, as build.sh and nix do, and not by `--manifest-path`
+# from outside it.
+
+# Blood programs need Haswell already, so the library may count on it as well. macOS builds for
+# arm64 only.
+[target.'cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "windows")))']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# The same for the C code, which is SQLite. The cryptography (aws-lc) picks its code when it runs
+# and is left alone: its own variable, empty, keeps these flags from it.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3"
+AWS_LC_SYS_CFLAGS_x86_64_unknown_linux_gnu = ""
+CFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+AWS_LC_SYS_CFLAGS_x86_64_pc_windows_msvc = ""
+# SQLite without what costs time and is of no use here: samples of the content of every index, which
+# each new connection read, and a count of its memory, which all threads shared behind a lock.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"

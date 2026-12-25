@@ -187,6 +187,8 @@ pub struct Chat {
     /// Set while the room list is on its way, and when it has to be fetched once more.
     pub listing: bool = false
     pub list_again: bool = false
+    /// Live messages since the pane was last asked for. Its answer may have been made before them.
+    pub arrived: Vec<str> = []
 }
 
 pub fn Chat.new(now: Now, lang: Lang = .En) -> Chat {
@@ -194,7 +196,9 @@ pub fn Chat.new(now: Now, lang: Lang = .En) -> Chat {
     c.say(w("Syncing. The first time this can take a few minutes.", "Wird synchronisiert. Beim ersten Mal kann das einige Minuten dauern."))
     c.ask("status", "", "{}")
     c.ask("verify_list", "", "{}")
-    c.list_rooms()
+    // With the first list, the bridge fetches the page of the room likely to be opened.
+    c.listing = true
+    c.ask("rooms", "", "{\"limit\":200,\"ahead\":$HISTORY}")
     c
 }
 
@@ -289,8 +293,10 @@ pub fn Chat.show(mut c: Chat, move pane: Pane) {
 /// The operation that fills the pane, and its arguments.
 priv fn Chat.source(c: Chat, before: str) -> (str, str) {
     let more = if before.is_empty() { "" } else { ",\"before\":${quote(before)}" }
+    // The newest page of a room may be there already, fetched ahead.
+    let newest = if before.is_empty() { ",\"ahead\":true" } else { more }
     match c.pane {
-        .Room => ("messages", room_args(c.open, ",\"limit\":$HISTORY$more")),
+        .Room => ("messages", room_args(c.open, ",\"limit\":$HISTORY$newest")),
         .Thread { root } => ("messages", room_args(c.open, ",\"limit\":$HISTORY,\"thread\":${quote(root)}$more")),
         .Threads => ("threads", room_args(c.open, ",\"limit\":50$more")),
         .Pins => ("pins", room_args(c.open, ",\"limit\":50")),
@@ -306,6 +312,7 @@ priv fn Chat.load_older(mut c: Chat) {
 }
 
 priv fn Chat.reload(mut c: Chat) {
+    c.arrived = []
     if c.pane is .Space { id, .. } {
         if id.is_empty() {
             c.listed = [Listed { id: s.id.clone(), name: s.name.clone(), space: true, joined: true } for s in c.spaces]
@@ -432,6 +439,7 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     } else if op == "shown" && room == c.place() {
         // Threads and pins come latest first, but are read like messages, latest last.
         c.messages = if c.pane == .Threads { upside_down(list_at(data, "threads")) } else if c.pane == .Pins { upside_down(list_at(data, "messages")) } else { list_at(data, "messages") }
+        c.keep_arrived()
         c.before = text_at(data, "before")
         if !c.failed { c.hush() }
         c.mark_read()
@@ -459,6 +467,21 @@ pub fn Chat.on_reply(mut c: Chat, tag: std.json.Cursor, reply: Reply) {
     } else if op != "read" && op != "shown" && op != "older" {
         c.say(w("Done", "Fertig"))
     }
+}
+
+/// Puts back the live messages that an answer replaced without holding them.
+priv fn Chat.keep_arrived(mut c: Chat) {
+    let late = std.mem.take(mut c.arrived)
+    for m in late {
+        if !c.has_message(text_at(cursor(m), "event_id")) { c.messages.push(m.clone()) }
+    }
+}
+
+priv fn Chat.has_message(c: Chat, id: str) -> bool {
+    for old in c.messages {
+        if text_at(cursor(old), "event_id") == id { return true }
+    }
+    false
 }
 
 pub fn Chat.on_event_json(mut c: Chat, json: str) {
@@ -493,10 +516,8 @@ pub fn Chat.on_event_json(mut c: Chat, json: str) {
         if c.pane is .Thread { root } {
             if text_at(cursor(m), "thread") != root { return }
         }
-        let id = text_at(cursor(m), "event_id")
-        for old in c.messages {
-            if text_at(cursor(old), "event_id") == id { return }
-        }
+        if c.has_message(text_at(cursor(m), "event_id")) { return }
+        c.arrived.push(m.clone())
         c.messages.push(m)
         c.mark_read()
     } else if c.pane is .Space { .. } {
