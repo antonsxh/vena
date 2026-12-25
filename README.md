@@ -197,6 +197,16 @@ vena tui --account default --account work    # both in one window; Ctrl-O change
 
 The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows); when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
 
+## Benchmarks
+
+Vena showed incoming messages sooner than iamb, while iamb started up faster. The first chart compares clients on a 10-room account. The second shows how much time Vena's read optimizations saved in a separate test on another machine.
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="Median times for Vena and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's read times before and after optimization" width="100%">
+</p>
+
+[Measurements, client versions and how to repeat the tests](docs/benchmarks.md)
+
 ## Where things are
 
 The account lives in `~/.local/share/vena`, on Windows in `%LOCALAPPDATA%\vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it, readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
