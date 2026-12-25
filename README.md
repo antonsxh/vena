@@ -41,12 +41,29 @@ Vena (Latin for *vein*) is written in [Blood](https://github.com/anomalyco/blood
 
 ## Install
 
-[Releases](https://github.com/antonsxh/vena/releases) have a ready program for Linux on x86-64 (glibc 2.38 or newer, as in Ubuntu 24.04 and Debian 13, and a processor from about 2015 on):
+[Releases](https://github.com/antonsxh/vena/releases) have a ready program for each system:
+
+| System | File | Needs |
+|---|---|---|
+| Debian, Ubuntu | `vena_*_amd64.deb`, `vena_*_arm64.deb` | Debian 13 or Ubuntu 24.04 |
+| Other Linux | `vena-*-linux-x86_64.tar.gz`, `vena-*-linux-arm64.tar.gz` | glibc 2.38 |
+| macOS | `vena-*-macos-arm64.tar.gz` | macOS 15 on Apple silicon |
+| Windows | `vena-*-windows-x86_64.zip` | Windows 10; experimental |
+
+On x86-64 the processor has to be from about 2015 or newer.
 
 ```sh
-tar -xzf vena-v*-linux-x86_64.tar.gz
-install -Dm755 vena-v*-linux-x86_64/vena ~/.local/bin/vena
+sudo apt install ./vena_*_amd64.deb                                   # Debian, Ubuntu
+
+tar -xzf vena-v*.tar.gz                                               # other Linux, macOS
+mkdir -p ~/.local/bin && install -m755 vena-v*/vena ~/.local/bin/vena
+
+nix run github:antonsxh/vena                                          # NixOS: builds from source
 ```
+
+On Windows, unpack the archive and put `vena.exe` in a folder on your `PATH`.
+
+The programs are not signed by a registered developer. macOS therefore refuses one that a browser downloaded, until you run `xattr -d com.apple.quarantine ~/.local/bin/vena`, and Windows may ask first.
 
 ## Build
 
@@ -58,7 +75,7 @@ git clone https://github.com/antonsxh/vena && cd vena
 install -Dm755 vena ~/.local/bin/vena
 ```
 
-Built and tested on Linux x86-64. The manifest has a macOS section that nobody has tried yet.
+On Windows you also need the Visual Studio Build Tools and LLVM; run `build.sh` in Git Bash. CI builds and tests all the systems above on every push.
 
 ## Start
 
@@ -178,11 +195,11 @@ vena tui --account default --account work    # both in one window; Ctrl-O change
 
 ## Several processes
 
-The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder; when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
+The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows); when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
 
 ## Where things are
 
-The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it, readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
+The account lives in `~/.local/share/vena`, on Windows in `%LOCALAPPDATA%\vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it, readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
 
 | | |
 |---|---|
@@ -196,18 +213,20 @@ The account lives in `~/.local/share/vena` (or `--home`, or `VENA_HOME`), and fu
 | `rust/src/trust.rs` | Who wrote a message, and how sure that is |
 | `rust/src/serve.rs` | Sockets, token and limits of `vena serve` |
 | `rust/src/host.rs` | Sharing one account between processes |
+| `rust/src/platform.rs` | What differs between Linux, macOS and Windows |
 
 ## Tests
 
 ```sh
 ./build.sh test   # unit tests
+tests/smoke.py vena   # the built program, without a server
 tests/e2e.sh      # everything else, against a Synapse it starts itself (pip install matrix-synapse)
 tests/oauth.sh    # logging in with OAuth; needs PostgreSQL and Matrix Authentication Service
 ```
 
 Single sign-on is tested with a stub of a CAS provider behind a real Synapse, not with a commercial one.
 
-All of them run on every push. `tests/e2e.py` runs single tests against a homeserver of your choice.
+All of them run on every push; on Windows, where Synapse does not run, only the first two. `tests/e2e.py` runs single tests against a homeserver of your choice.
 
 ## Good to know
 

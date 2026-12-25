@@ -3,6 +3,8 @@
 # Needs `synapse_homeserver` on the PATH, from `pip install matrix-synapse`.
 set -eu
 cd "$(dirname "$0")/.."
+# macOS has a long path there, and a socket's may only have about 100 bytes.
+[ "$(uname -s)" != Darwin ] || export TMPDIR=/tmp
 port=${PORT:-8118}
 export CAS_PORT=$((port + 2))
 work=$(mktemp -d "${TMPDIR:-/tmp}/vena-hs-XXXXXX")
@@ -16,7 +18,7 @@ for n in 0 1; do
     # From its own folder, because Synapse writes its log to the current one.
     (cd "$hs" && synapse_homeserver --server-name localhost --config-path "$hs/hs.yaml" --data-directory "$hs" \
         --generate-config --report-stats=no) >"$hs/setup.log" 2>&1 || { cat "$hs/setup.log"; exit 1; }
-    sed -i "s/port: 8008/port: $((port + n))/" "$hs/hs.yaml"
+    sed -i.bak "s/port: 8008/port: $((port + n))/" "$hs/hs.yaml"
     cat >>"$hs/hs.yaml" <<'LIMITS'
 
 # The generated file ends in a comment without a line break, hence the empty line above.
@@ -57,7 +59,7 @@ groups=(
     "serve_many"
 )
 # A test in no group would never run, and nobody would notice.
-missing=$(comm -23 <(grep -oP '^def test_\K\w+' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))
+missing=$(comm -23 <(sed -n 's/^def test_\([a-z0-9_]*\).*/\1/p' tests/e2e.py | sort) <(tr ' ' '\n' <<<"${groups[*]}" | sort))
 [ -z "$missing" ] || { echo "in no group: $missing"; exit 1; }
 
 pids=()

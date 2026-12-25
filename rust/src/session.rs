@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -55,7 +54,7 @@ use crate::{
     error::{OpError, chain},
     opened::Reader,
     packs::ROOM_PACKS,
-    timeline, trust,
+    platform, timeline, trust,
     verify::Flows,
 };
 
@@ -192,9 +191,9 @@ pub enum Credentials {
 
 /// 32 random bytes as hex.
 pub fn random_hex() -> Result<String, OpError> {
-    use std::io::Read;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes)
+        .map_err(|e| OpError::new("internal", format!("no random numbers: {e}")))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -213,10 +212,12 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     let _ = std::fs::remove_file(&temporary);
-    let mut file =
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+    let mut options = std::fs::OpenOptions::new();
+    let mut file = platform::private(options.write(true).create_new(true)).open(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    // Windows renames no file that is open.
+    drop(file);
     std::fs::rename(temporary, path)
 }
 
@@ -266,13 +267,26 @@ fn session_file(data_dir: &Path) -> PathBuf {
     data_dir.join("session.json")
 }
 
+/// Removes the stores of logins that failed or ended: their keys are gone. Only the host may do
+/// this, before anybody logs in.
+fn remove_other_stores(data_dir: &Path, current: Option<&str>) {
+    for entry in std::fs::read_dir(data_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with("store-") && Some(n) != current) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl Session {
     /// The saved account, or `None` when nobody is logged in.
     pub async fn restore(
         data_dir: &Path,
         events: broadcast::Sender<Arc<Value>>,
     ) -> Result<Option<Arc<Self>>, OpError> {
-        let Some(saved) = Saved::read(data_dir)? else { return Ok(None) };
+        let saved = Saved::read(data_dir)?;
+        remove_other_stores(data_dir, saved.as_ref().map(|s| s.store.as_str()));
+        let Some(saved) = saved else { return Ok(None) };
         let sync = if saved.sliding { VersionBuilder::Unstable } else { VersionBuilder::None };
         let store = data_dir.join(&saved.store);
         let client =
@@ -374,7 +388,12 @@ impl Session {
             && saved.store.starts_with("store-")
             && !saved.store.contains(['/', '.'])
         {
-            std::fs::remove_dir_all(data_dir.join(saved.store))?;
+            let removed = std::fs::remove_dir_all(data_dir.join(saved.store));
+            // Windows removes no file that is open, and the databases are until the client is gone.
+            // Without its key the store is unreadable, and the next host removes it.
+            if cfg!(not(windows)) {
+                removed?;
+            }
         }
         Ok(())
     }

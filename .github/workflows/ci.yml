@@ -20,10 +20,22 @@ env:
 
 jobs:
   build:
-    name: Build and unit tests
-    runs-on: ubuntu-24.04
+    name: Build and unit tests (${{ matrix.platform }})
+    strategy:
+      # One system failing says nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: windows-x86_64, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
     # The first run compiles the whole Matrix SDK; later ones take it from the cache.
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +43,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/blood
-          key: blood-${{ runner.os }}-${{ hashFiles('.github/scripts/install-blood.sh') }}
+          key: blood-${{ matrix.platform }}-${{ hashFiles('.github/scripts/install-blood.sh') }}
       - name: Install Blood
         run: .github/scripts/install-blood.sh
       - name: Install Rust
@@ -50,23 +62,48 @@ jobs:
         # In the release profile, so that it shares what is built already.
         run: cargo clippy --release --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
       - name: Pack
+        run: .github/scripts/pack.sh ${{ matrix.platform }}
+      - name: Test the program
+        run: $(command -v python3 || echo python) tests/smoke.py vena${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Install the Debian package on the oldest systems it is for
+        if: runner.os == 'Linux'
         run: |
-          strip vena
-          mkdir -p dist
-          .github/scripts/licences.py ~/.local/blood/LICENSE ~/.local/blood/THIRD-PARTY-NOTICES.md > dist/THIRD-PARTY-LICENCES.txt
-          cp vena README.md LICENSE dist/
-          ./vena --version
+          for image in debian:13 ubuntu:24.04; do
+              docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -c \
+                  'apt-get -qq update && apt-get -qq install -y /dist/*.deb >/dev/null && vena --version'
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vena-linux-x86_64
+          name: vena-${{ matrix.platform }}
           path: dist
+          if-no-files-found: error
           retention-days: 14
 
-  e2e:
-    name: End-to-end tests
-    needs: build
+  nix:
+    name: Nix flake
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix build --print-build-logs
+      - run: python3 tests/smoke.py result/bin/vena
+
+  e2e:
+    name: End-to-end tests (${{ matrix.platform }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # Synapse does not run on Windows; tests/smoke.py is what there is there.
+        include:
+          - { platform: linux-x86_64, os: ubuntu-24.04 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+          - { platform: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,13 +115,16 @@ jobs:
         run: pip install --quiet matrix-synapse==1.167.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: vena-linux-x86_64
+          name: vena-${{ matrix.platform }}
           path: dist
       - name: Test against a real homeserver
         run: |
-          install -m755 dist/vena vena
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz --strip-components=1 -C unpacked
+          install -m755 unpacked/vena vena
           tests/e2e.sh
       - name: Test logging in with OAuth
+        if: matrix.platform == 'linux-x86_64'
         env:
           MAS_VERSION: v1.31.1
           MAS_SHA256: 8eb7dfbcffa88eeaabec0210a6280c736d5f8bad169eb36ac3e9251a3fb9692d
@@ -93,4 +133,4 @@ jobs:
           curl -fsSL --retry 3 -o mas.tar.gz "https://github.com/element-hq/matrix-authentication-service/releases/download/$MAS_VERSION/mas-cli-x86_64-linux.tar.gz"
           echo "$MAS_SHA256  mas.tar.gz" | sha256sum -c -
           tar -xzf mas.tar.gz -C mas
-          PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | tail -1) MAS=$PWD/mas tests/oauth.sh
+          PG_BIN=$(printf "%s\n" /usr/lib/postgresql/*/bin | tail -1) MAS=$PWD/mas tests/oauth.sh
