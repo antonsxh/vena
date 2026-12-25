@@ -1,9 +1,12 @@
 name: CI
 
 on:
+  # Nothing here is compiled or tested, and a release tests everything regardless (it uses workflow_call).
   push:
     branches: [main]
+    paths-ignore: [docs/**, bench/**, assets/**, README.md]
   pull_request:
+    paths-ignore: [docs/**, bench/**, assets/**, README.md]
   workflow_call:
 
 permissions:
