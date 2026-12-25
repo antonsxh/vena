@@ -8,6 +8,7 @@
   clang,
   git,
   cacert,
+  zstd,
   autoPatchelfHook,
   blood,
 }:
@@ -15,12 +16,15 @@
 let
   version = (lib.importTOML ../rust/Cargo.toml).package.version;
 
-  library = rustPlatform.buildRustPackage {
-    pname = "vena-ffi";
+  # What both halves of the library are built with. Cargo takes over what the first one built only
+  # if nothing differs: not these, not the folder of the source, not that of the vendored crates.
+  rust = {
     inherit version;
-    src = ../rust;
     cargoLock.lockFile = ../rust/Cargo.lock;
-    nativeBuildInputs = [ cmake ];
+    nativeBuildInputs = [
+      cmake
+      zstd
+    ];
     dontUseCmakeConfigure = true;
     # nixpkgs asks for the system's cryptography and SQLite; vena is tested with the bundled ones,
     # which end up inside the library.
@@ -28,6 +32,62 @@ let
     # CI runs the tests; here they would compile the crate a second time.
     doCheck = false;
   };
+
+  # What decides how the dependencies come out, and more if asked for.
+  rustSource =
+    more:
+    lib.fileset.toSource {
+      root = ../rust;
+      fileset = lib.fileset.unions (
+        [
+          ../rust/Cargo.toml
+          ../rust/Cargo.lock
+          ../rust/.cargo
+          ../rust/vendor
+        ]
+        ++ more
+      );
+    };
+
+  # The Matrix SDK and the rest, built with an empty crate in place of ours, so that a change of our
+  # own sources leaves them as they are.
+  dependencies = rustPlatform.buildRustPackage (
+    rust
+    // {
+      pname = "vena-ffi-dependencies";
+      src = rustSource [ ];
+      postPatch = ''
+        mkdir src
+        touch src/lib.rs
+      '';
+      # An archive keeps the modification times, which Cargo goes by and the store does not keep.
+      # The empty crate is left out, so that it is never taken for ours.
+      installPhase = ''
+        runHook preInstall
+        find target -depth \( -name 'vena-ffi*' -o -name '*vena_ffi*' \) -exec rm -rf {} +
+        mkdir $out
+        tar --zstd -cf $out/target.tar.zst target
+        runHook postInstall
+      '';
+      dontFixup = true;
+    }
+  );
+
+  library = rustPlatform.buildRustPackage (
+    rust
+    // {
+      pname = "vena-ffi";
+      src = rustSource [ ../rust/src ];
+      # Cargo rebuilds what has files newer than its last build. The vendored crates were copied
+      # just now, so they get the store's time back; ours get the present one.
+      preBuild = ''
+        ${rust.preBuild}
+        tar --zstd -xf ${dependencies}/target.tar.zst
+        find "$NIX_BUILD_TOP/$(stripHash "$cargoDeps")" -exec touch -h -d @1 {} +
+        find src -type f -exec touch {} +
+      '';
+    }
+  );
 
   # The Blood packages in package.lock. A new Blood version changes this hash.
   packages = stdenvNoCC.mkDerivation {
@@ -108,6 +168,9 @@ stdenv.mkDerivation {
     [ "$($out/bin/vena --version)" = "vena ${version}" ]
     runHook postInstallCheck
   '';
+
+  # Apart, for CI to keep.
+  passthru = { inherit dependencies; };
 
   meta = {
     description = "Headless, end-to-end encrypted Matrix client for agents";
