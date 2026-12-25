@@ -36,6 +36,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The first run compiles the whole Matrix SDK; later ones take it from the cache.
     timeout-minutes: 90
+    # build.sh sets these, and Clippy has to see the same: the build scripts of the cryptography
+    # run again when they change, so each would undo what the other built. Harmless elsewhere.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     defaults:
       run:
         shell: bash
@@ -57,6 +62,20 @@ jobs:
           # The SDK is worth keeping even when a test of ours fails.
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A change to the vendored crates starts a new cache; the next step relies on it.
+          key: ${{ hashFiles('rust/vendor/**') }}
+          # rust-cache drops crates inside the workspace from the target folder; theirs go here.
+          cache-directories: ~/.cache/vena-vendored
+      - name: Bring back the vendored crates
+        # Cargo goes by the time of their files, which the checkout has just set to now. An old
+        # date is safe only because their hash is in the cache key: what is restored was built
+        # from these very files.
+        run: |
+          find rust/vendor -type f -exec touch -t 202001010000 {} +
+          if [ -d ~/.cache/vena-vendored ]; then
+              mkdir -p rust/target/release/build
+              cp -Rp ~/.cache/vena-vendored/. rust/target/release/build/
+          fi
       - name: Format
         working-directory: rust
         run: cargo fmt --check
@@ -67,6 +86,16 @@ jobs:
         # shares what is built already.
         working-directory: rust
         run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Set the vendored crates aside for the cache
+        # Also after a failure, as the cache is saved then too and is not saved again later.
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        run: |
+          rm -rf ~/.cache/vena-vendored
+          mkdir -p ~/.cache/vena-vendored
+          for crate in rust/vendor/*/; do
+              built=rust/target/release/build/$(basename "$crate")
+              if [ -d "$built" ]; then cp -Rp "$built" ~/.cache/vena-vendored/; fi
+          done
       - name: Pack
         run: .github/scripts/pack.sh ${{ matrix.platform }}
       - name: Test the program
