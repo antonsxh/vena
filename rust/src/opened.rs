@@ -1,6 +1,7 @@
 //! Opens the encrypted messages of a page, side by side, once their keys are there, and each of them
 //! only once: when the server hands out exactly the same again, its text is still known. Who sent it
 //! is judged anew at every reading, and whatever the server adds is taken from its new answer.
+//! A page can be opened ahead as far as its keys are here, see `Reader::warm`.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -9,7 +10,7 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use matrix_sdk::{
-    Room,
+    Room, SqliteCryptoStore,
     deserialized_responses::{DecryptedRoomEvent, EncryptionInfo, TimelineEvent},
     ruma::{
         UserId,
@@ -18,6 +19,10 @@ use matrix_sdk::{
         },
         serde::Raw,
     },
+};
+use matrix_sdk_base::crypto::{
+    store::CryptoStore,
+    types::events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
 };
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -116,6 +121,47 @@ impl Locked {
     }
 }
 
+/// A page taken apart: the events that are JSON, and of each what it takes to open it if it is
+/// encrypted.
+fn take_apart(page: &[Raw<AnyTimelineEvent>]) -> (Vec<Raw<AnyTimelineEvent>>, Vec<Option<Locked>>) {
+    page.iter()
+        .filter_map(|raw| Some((raw, raw.deserialize_as_unchecked::<Value>().ok()?)))
+        .map(|(raw, value)| (raw.clone(), Locked::new(value)))
+        .unzip()
+}
+
+/// What `ask` says of each key the messages need. A page has many messages for each key, so asking
+/// for the keys first costs next to nothing.
+async fn per_key<T, F: Future<Output = Option<T>>>(
+    locked: &[Option<Locked>],
+    ask: impl Fn(Lock) -> F,
+) -> HashMap<Lock, Option<T>> {
+    let mut keys = HashMap::new();
+    for Locked { lock, .. } in locked.iter().flatten() {
+        if !keys.contains_key(lock) {
+            keys.insert(lock.clone(), ask(lock.clone()).await);
+        }
+    }
+    keys
+}
+
+/// Which message of its key an event is, counted from the first one.
+fn message_index(raw: &Raw<AnyTimelineEvent>) -> Option<u32> {
+    let event = raw.deserialize_as_unchecked::<EncryptedEvent>().ok()?;
+    match event.content.scheme {
+        RoomEventEncryptionScheme::MegolmV1AesSha2(content) => {
+            Some(content.ciphertext.message_index())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a key that begins at `first` opens the message at `index`. Trying one that does not
+/// would make the SDK ask the backup and other devices for an earlier one.
+fn reaches(first: Option<u32>, index: Option<u32>) -> bool {
+    matches!((first, index), (Some(first), Some(index)) if first <= index)
+}
+
 /// Opens one event with the keys there are. Without them it stays as it is, with the reason.
 async fn open(room: &Room, raw: Raw<AnyTimelineEvent>) -> TimelineEvent {
     let encrypted = matches!(
@@ -169,29 +215,26 @@ pub async fn fetch_keys(room: &Room, sessions: HashSet<String>) -> HashSet<Strin
 }
 
 /// Opens pages, and remembers what it opened.
-#[derive(Default)]
-pub struct Reader(Mutex<Memory>);
+pub struct Reader {
+    /// The store the SDK keeps its keys in, to see how far back one goes without trying it.
+    keys: SqliteCryptoStore,
+    memory: Mutex<Memory>,
+}
 
 impl Reader {
+    pub fn new(keys: SqliteCryptoStore) -> Self {
+        Self { keys, memory: Mutex::default() }
+    }
+
     /// The events as `Room::messages` would give them, in order, without those that are not JSON.
     pub async fn open(&self, room: &Room, page: &[Raw<AnyTimelineEvent>]) -> Vec<TimelineEvent> {
-        let (events, locked): (Vec<Raw<AnyTimelineEvent>>, Vec<Option<Locked>>) = page
-            .iter()
-            .filter_map(|raw| Some((raw, raw.deserialize_as_unchecked::<Value>().ok()?)))
-            .map(|(raw, value)| (raw.clone(), Locked::new(value)))
-            .unzip();
+        let (events, locked) = take_apart(page);
 
-        // A page has many messages for each key, so asking for the keys first costs next to nothing.
-        let mut keys: HashMap<Lock, Option<Arc<EncryptionInfo>>> = HashMap::new();
-        for Locked { lock, .. } in locked.iter().flatten() {
-            if !keys.contains_key(lock) {
-                let info = match <&UserId>::try_from(lock.sender.as_str()) {
-                    Ok(sender) => room.get_encryption_info(&lock.session, sender).await,
-                    Err(_) => None,
-                };
-                keys.insert(lock.clone(), info);
-            }
-        }
+        let keys = per_key(&locked, |lock| async move {
+            let sender = <&UserId>::try_from(lock.sender.as_str()).ok()?;
+            room.get_encryption_info(&lock.session, sender).await
+        })
+        .await;
         let missing = keys.iter().filter(|(_, info)| info.is_none());
         let asked: HashSet<String> = missing.map(|(lock, _)| lock.session.clone()).collect();
         fetch_keys(room, asked.clone()).await;
@@ -221,6 +264,44 @@ impl Reader {
             }
         }
 
+        self.remember(&out, locked);
+        out
+    }
+
+    /// Opens what can be opened with the keys there are, for `open` to find it done. For a page
+    /// that is there before the sync is: it asks nobody for a key, as the sync may bring it, and
+    /// what it cannot open it leaves to `open`.
+    pub async fn warm(&self, room: &Room, page: &[Raw<AnyTimelineEvent>]) {
+        let (events, mut locked) = take_apart(page);
+        {
+            let memory = self.memory();
+            for slot in &mut locked {
+                // What brings others along is opened anew every time, and so not worth it here.
+                slot.take_if(|locked| {
+                    let sealed = locked.sealed.as_ref();
+                    sealed.is_none_or(|sealed| memory.get(&locked.id, sealed).is_some())
+                });
+            }
+        }
+        let first = per_key(&locked, |lock| async move {
+            let key = self.keys.get_inbound_group_session(room.room_id(), &lock.session).await;
+            Some(key.ok()??.first_known_index())
+        })
+        .await;
+        let (ready, locked): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .zip(locked)
+            .filter(|(raw, locked)| {
+                let first = locked.as_ref().and_then(|locked| *first.get(&locked.lock)?);
+                reaches(first, message_index(raw))
+            })
+            .unzip();
+        let open = open_all(room, &ready).await;
+        self.remember(&open, locked);
+    }
+
+    /// Keeps what was opened of the events in `out`, each beside what it was taken apart into.
+    fn remember(&self, out: &[TimelineEvent], locked: Vec<Option<Locked>>) {
         let mut memory = self.memory();
         for (event, locked) in out.iter().zip(locked) {
             if event.encryption_info().is_some()
@@ -233,16 +314,17 @@ impl Reader {
                 memory.put(id, Known { sealed, open: open.to_string() });
             }
         }
-        out
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.memory.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::*;
 
     fn event(change: impl Fn(&mut Value)) -> Value {
@@ -282,6 +364,29 @@ mod tests {
         let edit = json!({ "m.replace": { "type": "m.room.encrypted" } });
         assert!(!known(&memory, event(|e| e["unsigned"]["m.relations"] = edit.clone())));
         assert!(!known(&memory, event(|e| e["unsigned"]["redacted_because"] = json!({}))));
+    }
+
+    #[test]
+    fn only_a_key_that_goes_back_far_enough_is_tried_ahead() {
+        assert!(reaches(Some(0), Some(0)) && reaches(Some(2), Some(3)));
+        assert!(!reaches(Some(3), Some(2)));
+        assert!(!reaches(None, Some(2)) && !reaches(Some(0), None));
+    }
+
+    #[test]
+    fn the_index_of_a_message_is_read_from_its_ciphertext() {
+        // A Megolm message: version, index 5, one byte of text, its MAC and its signature.
+        let mut message = vec![3, 0x08, 5, 0x12, 1, 0];
+        message.extend([0; 8 + 64]);
+        let ciphertext = base64::engine::general_purpose::STANDARD_NO_PAD.encode(message);
+        let raw = event(|e| {
+            e["content"] = json!({
+                "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": ciphertext,
+                "session_id": "S", "sender_key": "A".repeat(43), "device_id": "D",
+            });
+        });
+        let raw = Raw::new(&raw).unwrap().cast_unchecked();
+        assert_eq!(message_index(&raw), Some(5));
     }
 
     #[test]

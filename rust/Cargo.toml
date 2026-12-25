@@ -1,6 +1,6 @@
 [package]
 name = "vena-ffi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "C ABI over matrix-rust-sdk: JSON requests in, JSON replies out"
 license = "MIT"
@@ -31,10 +31,21 @@ qrcode = { version = "0.15", default-features = false }
 rqrr = { version = "0.11", default-features = false }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
-# The SDK is compiled once and stays built, so it may take its time: for size, in one piece for each
-# crate. That makes the program 40% smaller, which is most of the memory it takes, and not slower:
-# the time goes into encryption, SQLite and JSON, which stay optimised for speed. LTO took twice as
-# long at every change and gained nothing on top.
+# The published 0.12.0 with one change, in src/olm/account/one_time_keys.rs: what belongs to the
+# private one-time keys is worked out when it is needed and not whenever an account is loaded, which
+# the SDK does at every sync. It took a quarter of the time between a message arriving and Vena
+# giving it out, and more the longer a device was in use.
+#
+# num_cpus is a few lines of our own, which do not read /proc/cpuinfo at every start.
+[patch.crates-io]
+num_cpus = { path = "vendor/num_cpus" }
+vodozemac = { path = "vendor/vodozemac" }
+
+# The SDK is compiled once and stays built, so it may take its time: in one piece for each crate, and
+# for size where speed makes no difference. Most of the time goes into encryption, SQLite, JSON and
+# the parts of the SDK between them, which are optimised for speed: that took a tenth off most
+# commands. The rest would add another 7 MB that way, for hardly any gain. LTO took twice as long at
+# every change and gained nothing on top.
 [profile.release]
 strip = "debuginfo"
 codegen-units = 1
@@ -45,16 +56,10 @@ h2 = { opt-level = "s" }
 hyper = { opt-level = "s" }
 hyper-util = { opt-level = "s" }
 matrix-sdk = { opt-level = "s" }
-matrix-sdk-base = { opt-level = "s" }
-matrix-sdk-common = { opt-level = "s" }
-matrix-sdk-crypto = { opt-level = "s" }
-matrix-sdk-sqlite = { opt-level = "s" }
 oauth2 = { opt-level = "s" }
 reqwest = { opt-level = "s" }
 ruma = { opt-level = "s" }
 ruma-client-api = { opt-level = "s" }
-ruma-common = { opt-level = "s" }
-ruma-events = { opt-level = "s" }
 rustls = { opt-level = "s" }
 # This crate only hands JSON around. Optimising the SDK's futures again inside it took minutes a build.
 vena-ffi = { opt-level = 1, codegen-units = 64 }

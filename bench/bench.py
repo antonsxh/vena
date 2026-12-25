@@ -2,14 +2,14 @@
 """Measures Matrix clients side by side on the server and data of seed.py.
 
     bench.py WORK --vena NAME=PROGRAM [--vena NAME=PROGRAM ...] [--iamb PROGRAM] [--gomuks PROGRAM]
-             [--commander PROGRAM] [--account small|large] [--only PART ...] [--runs N]
+             [--commander PROGRAM] [--commander-rs PROGRAM] [--account small|large] [--only PART ...] [--runs N]
 
 The first --vena also writes the messages the others receive. Results are added to
 WORK/results.jsonl, one line a measurement; report.py makes tables of them."""
 import argparse, json, os, random, shutil, sys, time
 from pathlib import Path
 
-from clients import Commander, Gomuks, Iamb, Vena, VenaMcp
+from clients import Commander, CommanderRs, Gomuks, Iamb, Vena, VenaMcp
 from drive import Failed, Lines, cpu_of, disk_of, memory_of, switches_of, tree
 from seed import PASSWORD, PORT, Served, Synapse, User, build, sentence
 
@@ -110,7 +110,8 @@ class Bench:
         run = self.work / "run" / options.account
         make = lambda kind, name, binary, at: kind(name, Path(binary).resolve(), run / name, self.world, PORT + 10 + at)
         self.venas = [make(Vena, name, binary, at) for at, (name, binary) in enumerate(options.vena)]
-        others = [("iamb", Iamb, options.iamb), ("gomuks", Gomuks, options.gomuks), ("matrix-commander", Commander, options.commander)]
+        others = [("iamb", Iamb, options.iamb), ("gomuks", Gomuks, options.gomuks), ("matrix-commander", Commander, options.commander),
+                  ("matrix-commander-rs", CommanderRs, options.commander_rs)]
         self.others = {name: make(kind, name, binary, 20 + at) for at, (name, kind, binary) in enumerate(others) if binary}
         self.clients = self.venas + list(self.others.values())
         self.dice = random.Random()
@@ -217,6 +218,15 @@ class Bench:
             return cost, {}
         return lambda: self.measured("send", client.name, work)
 
+    def catching_up(self, client):
+        def work():
+            for _ in range(3):
+                self.world.say()
+            text = self.world.marker()
+            synced = {"sync": True} if isinstance(client, CommanderRs) else {}
+            return client.send(self.world.outbox, text, **synced), {}
+        return lambda: self.measured("send news", client.name, work)
+
     def reading(self, client, limit, part):
         def work():
             marker, _ = self.world.say()
@@ -224,8 +234,9 @@ class Bench:
         return lambda: self.measured(part, client.name, work)
 
     def oneshot(self):
-        tools = [c for c in self.clients if isinstance(c, (Vena, Commander))]
-        self.rounds(self.o.runs, *[self.sending(c) for c in tools], *[self.reading(c, 30, "read 30") for c in tools],
+        tools = [c for c in self.clients if isinstance(c, (Vena, Commander, CommanderRs))]
+        self.rounds(self.o.runs, *[self.sending(c) for c in tools], *[self.catching_up(c) for c in tools],
+                    *[self.reading(c, 30, "read 30") for c in tools],
                     *[self.reading(c, 200, "read 200") for c in tools])
 
     def many(self):
@@ -266,13 +277,14 @@ class Bench:
         jobs = [series(c.name, "send http", c.serve, send, stop, pid) for c in self.clients if hasattr(c, "serve")]
         jobs += [series(c.name, "send mcp", lambda c=c: VenaMcp(c), send, stop, pid) for c in self.venas]
         jobs += [beside(c) for c in self.venas]
-        if commander := self.others.get("matrix-commander"):
-            def all_at_once():
+        def in_one(client):
+            def work():
                 texts = [self.world.marker() for _ in range(count)]
-                cost = commander.send(room, *texts)
+                cost = client.send(room, *texts)
                 self.world.heard(texts[-1])
                 return cost, {"messages": count}
-            jobs.append(lambda: self.measured("send in one", commander.name, all_at_once))
+            return lambda: self.measured("send in one", client.name, work)
+        jobs += [in_one(c) for c in self.clients if isinstance(c, (Commander, CommanderRs))]
         self.rounds(self.o.runs, *jobs)
 
     def restart(self):
@@ -418,7 +430,7 @@ class Bench:
                 it.news(self.world.history, "")
 
         shifts = [[(c.name, "idle server", c.serve, used) for c in self.clients if hasattr(c, "serve")]
-                  + [(c.name, "idle listen", c.listen) for c in self.clients if isinstance(c, Commander)],
+                  + [(c.name, "idle listen", c.listen) for c in self.clients if isinstance(c, (Commander, CommanderRs))],
                   [(c.name, "idle tui", lambda c=c: c.tui(self.world.history)) for c in self.clients if hasattr(c, "tui")],
                   [(c.name, "idle mcp", lambda c=c: VenaMcp(c), used) for c in self.venas]]
         def watched(shift):
@@ -485,6 +497,7 @@ def main():
     p.add_argument("--iamb")
     p.add_argument("--gomuks")
     p.add_argument("--commander")
+    p.add_argument("--commander-rs")
     p.add_argument("--account", choices=["small", "large"], default="small")
     p.add_argument("--only", nargs="+", default=[*PARTS, "old"], choices=[*PARTS, "old"],
                    help="without `login` it goes on from the state the last logins left; `old` goes with `login`")

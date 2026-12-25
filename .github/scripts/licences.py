@@ -9,11 +9,15 @@ meta = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", "rust/Cargo.toml",
      "--filter-platform", host]))
 print("Vena links the following libraries. The source of each is at the address given.\n")
+vena = next(p["version"] for p in meta["packages"] if p["name"] == "vena-ffi")
 texts = {}
 for package in sorted(meta["packages"], key=lambda p: p["name"]):
     if package["name"] == "vena-ffi":
         continue
     source = package["repository"] or f"https://crates.io/crates/{package['name']}"
+    if package["source"] is None:
+        # Not as published: what is linked is the copy in this repository.
+        source = f"https://github.com/antonsxh/vena/tree/v{vena}/rust/vendor/{package['name']}"
     print(f"{package['name']} {package['version']}  {package['license'] or 'see its source'}  {source}")
     for file in sorted(Path(package["manifest_path"]).parent.iterdir()):
         if file.is_file() and file.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE")):

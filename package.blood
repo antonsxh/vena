@@ -1,6 +1,6 @@
 Package {
     name: "vena"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "vena.main"
     toolchain: "0.0.22"
     ffi: Ffi {

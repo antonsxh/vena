@@ -28,9 +28,9 @@ One program, four ways in:
   <img src="assets/tui.svg" alt="The vena TUI: rooms on the left, an encrypted conversation on the right" width="860">
 </p>
 
-New in 0.2.0 are [HTTP access](docs/http.md), [several accounts](docs/accounts.md), [stickers and custom emoji](docs/packs.md) and a German terminal interface.
+New in 0.3.0: Vena starts, reads and shows new messages [faster](#benchmarks). Version 0.2.0 brought [HTTP access](docs/http.md), [several accounts](docs/accounts.md), [stickers and custom emoji](docs/packs.md) and a German terminal interface.
 
-**Upgrading from 0.1.0?** Quit all running Vena processes, including terminal clients and MCP servers, before starting 0.2.0. An older process holding the account cannot enforce the [new rules for unverified devices](docs/trust.md). Vena reports `incompatible_host` until that process exits.
+**Upgrading from 0.1.0?** Quit all running Vena processes, including terminal clients and MCP servers, before starting 0.3.0. An older process holding the account cannot enforce the [new rules for unverified devices](docs/trust.md). Vena reports `incompatible_host` until that process exits.
 
 An agent that reports, asks and waits for the answer fits in two lines:
 
@@ -197,14 +197,14 @@ vena tui --account default --account work    # both in one window; Ctrl-O change
 
 ## Several processes
 
-The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows). When it exits, the next one takes over. The TUI, an MCP server and any number of commands can work side by side. Vena 0.2.0 checks the host's protocol version before forwarding a command or subscribing to events.
+The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows). When it exits, the next one takes over. The TUI, an MCP server and any number of commands can work side by side. Since 0.2.0, Vena checks the host's protocol version before forwarding a command or subscribing to events.
 
 ## Benchmarks
 
-Vena showed incoming messages sooner than iamb, while iamb started up faster. The first chart compares clients on a 10-room account. The second shows how much time Vena's read optimizations saved in a separate test on another machine.
+With the same steps, Vena was the fastest of five clients at every task in the chart, though for live events it is as good as level with gomuks. matrix-commander-rs can send sooner if it does not sync first, and reaches its first message sooner without verifying the device. The lower part shows what the latest optimizations saved.
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="Median times for Vena and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's read times before and after optimization" width="100%">
+  <img src="assets/benchmarks.svg" alt="Median times for Vena, matrix-commander-rs and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's times before and after its latest optimizations" width="100%">
 </p>
 
 [Measurements, client versions and how to repeat the tests](docs/benchmarks.md)

@@ -1,14 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 1014" role="img" aria-labelledby="title description">
-  <title id="title">Vena, matrix-commander, iamb and gomuks on a 10-room Matrix account</title>
-  <desc id="description">Median times in milliseconds. Each pair shares a scale starting at zero. The first run compares four clients before Vena's read optimizations. The second compares Vena builds on a different machine. Details in docs/benchmarks.md.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 1600" role="img" aria-labelledby="title description">
+  <title id="title">Vena, matrix-commander-rs, matrix-commander, iamb and gomuks on a 10-room Matrix account</title>
+  <desc id="description">Median times in milliseconds, lower is better. The bars of each task share a scale that starts at zero. Below, the same tasks with Vena before and after its last optimizations. Details in docs/benchmarks.md.</desc>
   <defs>
     <linearGradient id="vein">
       <stop stop-color="#b3122f"/><stop offset=".58" stop-color="#e11d3f"/><stop offset="1" stop-color="#ff5a5f"/>
     </linearGradient>
+    <clipPath id="edge"><rect width="1160" height="1600" rx="18"/></clipPath>
     <style>
-      text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:19px;fill:#ffe9e6}
-      .caption{font-size:17px;fill:#c99aa0}
+      text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:18px;fill:#ffe9e6}
+      .caption{font-size:16px;fill:#c99aa0}
       .heading{font-size:28px;font-weight:700}
+      .section{font-size:20px;font-weight:700;fill:#c99aa0}
       .metric{font-size:20px;font-weight:600}
       .vena{fill:#ff686d;font-weight:700}
       .other{fill:#dfb7bb}
@@ -17,102 +19,140 @@
       .node{stroke:#ff5a5f;stroke-width:3;fill:#14070b}
     </style>
   </defs>
-  <rect width="1160" height="1014" rx="18" fill="#14070b"/>
+  <g clip-path="url(#edge)">
+  <rect width="1160" height="1600" fill="#14070b"/>
   <circle cx="30" cy="27" r="7" fill="#5a0b1c"/><circle cx="54" cy="27" r="7" fill="#b3122f"/><circle cx="78" cy="27" r="7" fill="#ff5a5f"/>
   <text x="580" y="33" class="caption" text-anchor="middle">vena  /  encrypted Matrix messages</text>
   <path class="wire" d="M926 27C1000 27 1000 13 1060 13H1121M926 27C1000 27 1000 41 1060 41H1121"/>
   <path d="M926 27H1090" stroke="#e11d3f" stroke-width="4" stroke-linecap="round"/>
   <g class="node"><circle cx="1124" cy="13" r="5"/><circle cx="1093" cy="27" r="5"/><circle cx="1124" cy="41" r="5"/></g>
   <path class="rule" d="M0 55H1160"/>
-  <text class="heading" x="36" y="102">Four clients before Vena’s read optimizations</text>
-  <text class="caption" x="36" y="135">10 rooms · median time in ms · lower is better · each pair has its own scale</text>
-  <path class="rule" d="M580 166V694M36 287H1124M36 429H1124M36 571H1124"/>
-  <!-- Each pair uses a 236-unit track, scaled to its slower median. -->
-  <g transform="translate(36 182)">
-    <text class="metric">CLI · Send one message</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">253</text></g>
-    <rect x="198" y="24" width="32.05" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">matrix-commander</text><text class="other" x="510" y="75" text-anchor="end">1863</text>
-    <rect x="198" y="60" width="236" height="14" rx="7" fill="#b07c85"/>
+  <text class="heading" x="36" y="102">Five clients, one homeserver</text>
+  <text class="caption" x="36" y="135">10 rooms · median time in ms · lower is better · each task has its own scale</text>
+  <text class="section" x="36" y="182">Command line and first login</text><path class="rule" d="M407 176H1124"/>
+  <g transform="translate(36 218)">
+    <text class="metric">Send one message, after a sync</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">143</text>
+    <rect x="214" y="20" width="43.32" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">matrix-commander-rs</text><text class="other" x="510" y="66" text-anchor="end">191</text>
+    <rect x="214" y="52" width="57.86" height="14" rx="7" fill="#b07c85"/>
+    <text class="other" y="98">matrix-commander</text><text class="other" x="510" y="98" text-anchor="end">779</text>
+    <rect x="214" y="84" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(614 182)">
-    <text class="metric">CLI · Read 200 messages</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">457</text></g>
-    <rect x="198" y="24" width="52.36" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">matrix-commander</text><text class="other" x="510" y="75" text-anchor="end">2060</text>
-    <rect x="198" y="60" width="236" height="14" rx="7" fill="#b07c85"/>
+  <g transform="translate(614 218)">
+    <text class="metric">Read the latest 30 messages</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">95</text>
+    <rect x="214" y="20" width="30.34" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">matrix-commander-rs</text><text class="other" x="510" y="66" text-anchor="end">128</text>
+    <rect x="214" y="52" width="40.88" height="14" rx="7" fill="#b07c85"/>
+    <text class="other" y="98">matrix-commander</text><text class="other" x="510" y="98" text-anchor="end">739</text>
+    <rect x="214" y="84" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(36 324)">
-    <text class="metric">Terminal · Restart to first message</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">287</text></g>
-    <rect x="198" y="24" width="236" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">iamb</text><text class="other" x="510" y="75" text-anchor="end">193</text>
-    <rect x="198" y="60" width="158.70" height="14" rx="7" fill="#b07c85"/>
+  <g transform="translate(36 370)">
+    <text class="metric">Read the latest 200 messages</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">157</text>
+    <rect x="214" y="20" width="44.32" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">matrix-commander-rs</text><text class="other" x="510" y="66" text-anchor="end">181</text>
+    <rect x="214" y="52" width="51.10" height="14" rx="7" fill="#b07c85"/>
+    <text class="other" y="98">matrix-commander</text><text class="other" x="510" y="98" text-anchor="end">836</text>
+    <rect x="214" y="84" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(614 324)">
-    <text class="metric">Terminal · Show an incoming message</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">131</text></g>
-    <rect x="198" y="24" width="19.21" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">iamb</text><text class="other" x="510" y="75" text-anchor="end">1609</text>
-    <rect x="198" y="60" width="236" height="14" rx="7" fill="#b07c85"/>
+  <g transform="translate(614 370)">
+    <text class="metric">Log in, verify and send</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">1107</text>
+    <rect x="214" y="20" width="126.15" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">iamb</text><text class="other" x="510" y="66" text-anchor="end">1415</text>
+    <rect x="214" y="52" width="161.25" height="14" rx="7" fill="#b07c85"/>
+    <text class="other" y="98">gomuks</text><text class="other" x="510" y="98" text-anchor="end">2071</text>
+    <rect x="214" y="84" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(36 466)">
-    <text class="metric">Server · Read 400 with key backup</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">1077</text></g>
-    <rect x="198" y="24" width="111.92" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">gomuks</text><text class="other" x="510" y="75" text-anchor="end">2271</text>
-    <rect x="198" y="60" width="236" height="14" rx="7" fill="#b07c85"/>
+  <text class="section" x="36" y="536">Terminal</text><path class="rule" d="M155 530H1124"/>
+  <g transform="translate(36 572)">
+    <text class="metric">Restart to a missed message</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">113</text>
+    <rect x="214" y="20" width="205.14" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">iamb</text><text class="other" x="510" y="66" text-anchor="end">130</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(614 466)">
-    <text class="metric">Server · Read the latest 200 again</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">202</text></g>
-    <rect x="198" y="24" width="236" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">gomuks</text><text class="other" x="510" y="75" text-anchor="end">101</text>
-    <rect x="198" y="60" width="118" height="14" rx="7" fill="#b07c85"/>
+  <g transform="translate(614 572)">
+    <text class="metric">Show an incoming message</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">77</text>
+    <rect x="214" y="20" width="11.55" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">iamb</text><text class="other" x="510" y="66" text-anchor="end">1573</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(36 608)">
-    <text class="metric">Server · Send 20 messages</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">1623</text></g>
-    <rect x="198" y="24" width="236" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">gomuks</text><text class="other" x="510" y="75" text-anchor="end">1597</text>
-    <rect x="198" y="60" width="232.22" height="14" rx="7" fill="#b07c85"/>
+  <text class="section" x="36" y="706">Server</text><path class="rule" d="M130 700H1124"/>
+  <g transform="translate(36 742)">
+    <text class="metric">Restart to a missed message</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">89</text>
+    <rect x="214" y="20" width="165.39" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">127</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(614 608)">
-    <text class="metric">Server · Deliver a live event</text>
-    <g class="vena"><text class="vena" y="39">vena</text><text class="vena" x="510" y="39" text-anchor="end">131</text></g>
-    <rect x="198" y="24" width="236" height="14" rx="7" fill="url(#vein)"/>
-    <text class="other" y="75">gomuks</text><text class="other" x="510" y="75" text-anchor="end">75</text>
-    <rect x="198" y="60" width="135.11" height="14" rx="7" fill="#b07c85"/>
+  <g transform="translate(614 742)">
+    <text class="metric">Deliver a live event</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">74</text>
+    <rect x="214" y="20" width="223.90" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">78</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <path class="rule" d="M0 720H1160"/>
-  <rect x="20" y="740" width="1120" height="254" rx="12" fill="#240c13"/>
-  <text class="heading" x="44" y="783">Vena before and after optimization</text>
-  <text class="caption" x="44" y="815">Separate machine · Vena only · 10 rooms · median time in ms</text>
-  <g class="caption" text-anchor="end">
-    <text class="caption" x="700" y="854">Before</text>
-    <text class="caption" x="874" y="854">After</text>
-    <text class="caption" x="1116" y="854">Time saved</text>
+  <g transform="translate(36 862)">
+    <text class="metric">Read the latest 200 again</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">62</text>
+    <rect x="214" y="20" width="142.06" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">103</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <path class="rule" d="M44 866H1116"/>
-  <g transform="translate(0 897)">
-    <text x="44">CLI · Read 200 messages</text>
-    <text class="other" x="700" text-anchor="end">294</text>
-    <path d="M742 -7H778M771 -14L778 -7L771 0" fill="none" stroke="#b07c85" stroke-width="2"/>
-    <text x="874" text-anchor="end">195</text>
-    <text class="vena" x="1116" text-anchor="end">34%</text>
+  <g transform="translate(614 862)">
+    <text class="metric">Read 400 with key backup</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">499</text>
+    <rect x="214" y="20" width="68.15" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">1728</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(0 934)">
-    <text x="44">Server · Read 400 with key backup</text>
-    <text class="other" x="700" text-anchor="end">956</text>
-    <path d="M742 -7H778M771 -14L778 -7L771 0" fill="none" stroke="#b07c85" stroke-width="2"/>
-    <text x="874" text-anchor="end">461</text>
-    <text class="vena" x="1116" text-anchor="end">52%</text>
+  <g transform="translate(36 982)">
+    <text class="metric">The same 400 again</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">142</text>
+    <rect x="214" y="20" width="158.82" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">211</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
   </g>
-  <g transform="translate(0 971)">
-    <text x="44">Server · Read the latest 200 again</text>
-    <text class="other" x="700" text-anchor="end">195</text>
-    <path d="M742 -7H778M771 -14L778 -7L771 0" fill="none" stroke="#b07c85" stroke-width="2"/>
-    <text x="874" text-anchor="end">46</text>
-    <text class="vena" x="1116" text-anchor="end">76%</text>
+  <g transform="translate(614 982)">
+    <text class="metric">Send 20 messages</text>
+    <text class="vena" y="34">vena</text><text class="vena" x="510" y="34" text-anchor="end">1463</text>
+    <rect x="214" y="20" width="215.39" height="14" rx="7" fill="url(#vein)"/>
+    <text class="other" y="66">gomuks</text><text class="other" x="510" y="66" text-anchor="end">1603</text>
+    <rect x="214" y="52" width="236.00" height="14" rx="7" fill="#b07c85"/>
+  </g>
+  <text class="caption" x="36" y="1116">matrix-commander-rs is faster where it does less: 92 ms to send without looking for new messages and</text>
+  <text class="caption" x="36" y="1141">devices first, and 723 ms from login to a first message on a device that stays unverified.</text>
+  <rect x="0" y="1178" width="1160" height="422" fill="#240c13"/><path class="rule" d="M0 1178H1160"/>
+  <text class="heading" x="36" y="1226">Vena before and after</text>
+  <text class="caption" x="36" y="1258">Vena 0.2.0 and 0.3.0, measured in turns · median time in ms</text>
+  <text class="caption" x="700" y="1288" text-anchor="end">Before</text><text class="caption" x="800" y="1288" text-anchor="end">Now</text><text class="caption" x="1124" y="1288" text-anchor="end">Time saved</text>
+  <path class="rule" d="M36 1302H1124"/>
+  <text x="36" y="1334">CLI · Send one message, after a sync</text><text class="other" x="700" y="1334" text-anchor="end">204</text><text class="vena" x="800" y="1334" text-anchor="end">143</text><text class="vena" x="1124" y="1334" text-anchor="end">30%</text>
+  <rect x="838" y="1321" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1321" width="59.80" height="14" rx="7" fill="url(#vein)"/>
+  <path class="rule" d="M36 1348H1124"/>
+  <text x="36" y="1380">CLI · Read the latest 30 messages</text><text class="other" x="700" y="1380" text-anchor="end">190</text><text class="vena" x="800" y="1380" text-anchor="end">95</text><text class="vena" x="1124" y="1380" text-anchor="end">50%</text>
+  <rect x="838" y="1367" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1367" width="100.00" height="14" rx="7" fill="url(#vein)"/>
+  <path class="rule" d="M36 1394H1124"/>
+  <text x="36" y="1426">CLI · Read the latest 200 messages</text><text class="other" x="700" y="1426" text-anchor="end">238</text><text class="vena" x="800" y="1426" text-anchor="end">157</text><text class="vena" x="1124" y="1426" text-anchor="end">34%</text>
+  <rect x="838" y="1413" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1413" width="68.07" height="14" rx="7" fill="url(#vein)"/>
+  <path class="rule" d="M36 1440H1124"/>
+  <text x="36" y="1472">Terminal · Restart to a missed message</text><text class="other" x="700" y="1472" text-anchor="end">173</text><text class="vena" x="800" y="1472" text-anchor="end">113</text><text class="vena" x="1124" y="1472" text-anchor="end">35%</text>
+  <rect x="838" y="1459" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1459" width="69.36" height="14" rx="7" fill="url(#vein)"/>
+  <path class="rule" d="M36 1486H1124"/>
+  <text x="36" y="1518">Server · Restart to a missed message</text><text class="other" x="700" y="1518" text-anchor="end">141</text><text class="vena" x="800" y="1518" text-anchor="end">89</text><text class="vena" x="1124" y="1518" text-anchor="end">37%</text>
+  <rect x="838" y="1505" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1505" width="73.76" height="14" rx="7" fill="url(#vein)"/>
+  <path class="rule" d="M36 1532H1124"/>
+  <text x="36" y="1564">Empty folder to first encrypted message</text><text class="other" x="700" y="1564" text-anchor="end">1271</text><text class="vena" x="800" y="1564" text-anchor="end">1107</text><text class="vena" x="1124" y="1564" text-anchor="end">13%</text>
+  <rect x="838" y="1551" width="200" height="14" rx="7" fill="#53202c"/>
+    <rect x="838" y="1551" width="25.81" height="14" rx="7" fill="url(#vein)"/>
   </g>
 </svg>

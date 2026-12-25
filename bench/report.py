@@ -9,7 +9,8 @@ from statistics import median
 
 PARTS = {
     "login": "Empty folder to first encrypted message sent",
-    "send": "One encrypted message, one process",
+    "send": "One encrypted message, one process (matrix-commander-rs without a sync)",
+    "send news": "The same after three missed messages, all with a sync first",
     "read 30": "Read the 30 newest messages, one process",
     "read 200": "Read the 200 newest messages, one process",
     "send beside": "20 messages, one process each, while another process has the account open",
