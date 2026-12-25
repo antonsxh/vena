@@ -425,6 +425,53 @@ def test_sso(a, b, room):
     grace.ok("logout")
 
 
+def test_sync_timeout(a, b, room):
+    """A new process tells the server not to wait: some wait 30 s when `timeout` is left out."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    syncs = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def forward(self):
+            if "simplified_msc3575/sync" in self.path:
+                syncs.append(self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            server = http.client.HTTPConnection(urllib.parse.urlsplit(SERVER).netloc, timeout=60)
+            server.request(self.command, self.path, body, {k: v for k, v in self.headers.items()
+                                                           if k.lower() not in ("host", "accept-encoding")})
+            answer = server.getresponse()
+            data = answer.read()
+            if self.path.endswith("/login") and self.command == "POST":
+                # It would send vena past the proxy, straight to the server.
+                data = json.dumps({k: v for k, v in json.loads(data).items() if k != "well_known"}).encode()
+            try:
+                self.send_response(answer.status)
+                self.send_header("Content-Type", answer.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except ConnectionError:
+                pass  # The process is done and waits for no more news.
+
+        do_GET = do_POST = do_PUT = do_DELETE = forward
+
+        def log_message(self, *args):
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    watched = Account("watched", a.user, a.password)
+    try:
+        watched.ok("login", a.user, "--homeserver", f"http://127.0.0.1:{proxy.server_port}",
+                   env={"VENA_PASSWORD": a.password})
+        syncs.clear()
+        watched.ok("create", "--name", "watched")
+        went_on = [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query) for path in syncs if "pos=" in path]
+        assert went_on and all("timeout" in query for query in went_on), syncs
+        watched.ok("logout")
+    finally:
+        proxy.shutdown()
+
+
 def packs_of(account, room, *wanted):
     """The packs to choose from in a room, once those in `wanted` have arrived with the sync."""
     end = time.time() + 15
