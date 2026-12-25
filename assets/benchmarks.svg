@@ -128,7 +128,7 @@
   <text class="caption" x="36" y="1141">devices first, and 723 ms from login to a first message on a device that stays unverified.</text>
   <rect x="0" y="1178" width="1160" height="422" fill="#240c13"/><path class="rule" d="M0 1178H1160"/>
   <text class="heading" x="36" y="1226">Vena before and after</text>
-  <text class="caption" x="36" y="1258">Vena 0.2.0 and the current build, measured in turns · median time in ms</text>
+  <text class="caption" x="36" y="1258">Vena 0.2.0 and 0.3.0, measured in turns · median time in ms</text>
   <text class="caption" x="700" y="1288" text-anchor="end">Before</text><text class="caption" x="800" y="1288" text-anchor="end">Now</text><text class="caption" x="1124" y="1288" text-anchor="end">Time saved</text>
   <path class="rule" d="M36 1302H1124"/>
   <text x="36" y="1334">CLI · Send one message, after a sync</text><text class="other" x="700" y="1334" text-anchor="end">204</text><text class="vena" x="800" y="1334" text-anchor="end">143</text><text class="vena" x="1124" y="1334" text-anchor="end">30%</text>

@@ -2,9 +2,9 @@
 
 [Back to the README](../README.md#benchmarks)
 
-All clients used the same local Synapse 1.167.1 and took turns on the same machine, an Intel Xeon E5-2699 v3 with Debian 13. The homeserver and the clients' folders were in RAM. Each cell gives the median elapsed time in milliseconds, and "Runs" the smallest number of measurements behind one cell of the row. A dash means that the client was not measured at that task. No measurement was flagged as disturbed by other programs.
+All clients used the same local Synapse 1.167.1 and took turns on the same machine, an Intel Xeon E5-2699 v3 with Debian 13. The homeserver and the clients' folders were in RAM. Each cell gives the median elapsed time in milliseconds, and "Runs" the smallest number of measurements behind one cell of the row. A dash means that there is no measurement, because the client cannot do the task in this form or was left out. Vena 0.2.0 has none in two of the terminal rows, where its run in the second session failed. The commands that send or read once and the incoming messages were measured in a second session, because a build was running during the first. No measurement was flagged as disturbed by other programs.
 
-"Vena" is the current build. "Vena 0.2.0" is commit [ce83b74](https://github.com/antonsxh/vena/commit/ce83b74), from before the latest optimizations. The other clients are matrix-commander-rs 0.14.0, matrix-commander 8.0.6, iamb 0.13.1 and gomuks 0.2612.0.
+"Vena" is the optimized build of commit [1c8fc6a](https://github.com/antonsxh/vena/commit/1c8fc6a), and "Vena 0.2.0" the release before it. 0.3.0 adds fixes to that commit. Compared side by side, the two took the same time within the spread between runs. The other clients are matrix-commander-rs 0.14.0, matrix-commander 8.0.6, iamb 0.13.1 and gomuks 0.2612.0.
 
 ## 10 rooms
 
