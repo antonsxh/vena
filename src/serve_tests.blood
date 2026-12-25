@@ -103,7 +103,7 @@ test "MCP over HTTP answers with JSON, accepts notifications and knows its versi
 }
 
 test "errors have fitting statuses, and an outcome finds its request" {
-    for (code, status) in [("invalid_args", 400u64), ("denied", 403u64), ("device_not_verified", 403u64), ("not_found", 404u64), ("ambiguous", 409u64), ("rate_limited", 429u64), ("internal", 500u64), ("server", 502u64), ("busy", 503u64), ("not_logged_in", 503u64), ("timeout", 504u64)] {
+    for (code, status) in [("invalid_args", 400u64), ("denied", 403u64), ("device_not_verified", 403u64), ("not_found", 404u64), ("ambiguous", 409u64), ("rate_limited", 429u64), ("internal", 500u64), ("server", 502u64), ("busy", 503u64), ("incompatible_host", 503u64), ("not_logged_in", 503u64), ("timeout", 504u64)] {
         assert http_status(code) == status
     }
     let good = Reply { ok: true, data: "{\"a\":1}", error: "" }

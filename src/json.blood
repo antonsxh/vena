@@ -3,6 +3,25 @@ namespace vena
 
 pub fn quote(s: str) -> str { std.json.encode<str>(s) }
 
+/// The same JSON for a terminal: control characters that JSON may hold as they are, such as U+009B,
+/// which begins an escape sequence, are written as `\u009b`. They can only stand inside of strings,
+/// where that means the same.
+pub fn visible(json: str) -> str {
+    // Line breaks between values are no hazard, and all others below U+0020 are escaped already.
+    if !terminal.has_term_hazard(json.replace("\n", " ")) { return json.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < json.len() {
+        let found = std.text.decode_char(json, at)
+        if found.c >= 0x7F && terminal.is_term_hazard(found.c) {
+            out.push("\\u")
+            for shift in [12u32, 8u32, 4u32, 0u32] { std.text.push_scalar(mut out, std.enc.hex_digit_lower((found.c >> shift & 0xF).to_u64()).to_u32()) }
+        } else { std.text.push_scalar(mut out, found.c) }
+        at += found.len
+    }
+    out
+}
+
 /// The text at `key`, or nothing when it is missing, null or something else.
 pub fn text_at(c: std.json.Cursor, key: str) -> str {
     let found = c.get_field(key) ?? .None

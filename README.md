@@ -28,7 +28,9 @@ One program, four ways in:
   <img src="assets/tui.svg" alt="The vena TUI: rooms on the left, an encrypted conversation on the right" width="860">
 </p>
 
-This page describes the current state of `main`. Release 0.1.0 does not have `vena serve`, several accounts, stickers, German and the rules for unverified devices yet.
+New in 0.2.0 are [HTTP access](docs/http.md), [several accounts](docs/accounts.md), [stickers and custom emoji](docs/packs.md) and a German terminal interface.
+
+**Upgrading from 0.1.0?** Quit all running Vena processes, including terminal clients and MCP servers, before starting 0.2.0. An older process holding the account cannot enforce the [new rules for unverified devices](docs/trust.md). Vena reports `incompatible_host` until that process exits.
 
 An agent that reports, asks and waits for the answer fits in two lines:
 
@@ -130,7 +132,7 @@ claude mcp add matrix -- vena mcp
 | `--read-only` | Offers only tools that change nothing |
 | `--room ROOM` | Allows only this room; repeatable |
 | `--files FOLDER` | Offers `send_file`, `download`, `set_avatar` and `pack_add`, inside this folder only |
-| `--verified-only` | Leaves out every message whose sender is not proven, and says how many in `left_out`. That includes everything in rooms without encryption, and reactions, which Matrix never encrypts |
+| `--verified-only` | Leaves out every message whose sender is not proven, and says how many in `left_out`. That includes everything in rooms without encryption, messages that cannot be decrypted, and reactions, which Matrix never encrypts |
 
 Logging in, logging out, recovery keys, verification and the choice of who gets keys are never offered as tools, and files only with `--files`. Messages are written by other people, so an agent that reads them can be lied to: the server tells the agent to treat them as information, but that is advice to a model and not a barrier. Use the options above to limit what a fooled agent could do.
 
@@ -195,11 +197,38 @@ vena tui --account default --account work    # both in one window; Ctrl-O change
 
 ## Several processes
 
-The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows); when it exits, the next one takes over. So the TUI, an MCP server and any number of commands work side by side.
+The encryption keys can have only one writer. The first `vena` process that needs the account opens it and serves the others through a socket in the data folder (a named pipe on Windows). When it exits, the next one takes over. The TUI, an MCP server and any number of commands can work side by side. Vena 0.2.0 checks the host's protocol version before forwarding a command or subscribing to events.
+
+## Benchmarks
+
+Vena showed incoming messages sooner than iamb, while iamb started up faster. The first chart compares clients on a 10-room account. The second shows how much time Vena's read optimizations saved in a separate test on another machine.
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="Median times for Vena and matrix-commander on the command line, iamb in the terminal and gomuks as a server, followed by Vena's read times before and after optimization" width="100%">
+</p>
+
+[Measurements, client versions and how to repeat the tests](docs/benchmarks.md)
 
 ## Where things are
 
-The account lives in `~/.local/share/vena`, on Windows in `%LOCALAPPDATA%\vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it, readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them: whoever can read your files can read your messages.
+The account lives in `~/.local/share/vena`, on Windows in `%LOCALAPPDATA%\vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it. On Linux and macOS Vena makes the folder readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them. Anyone who can read these files can read your messages.
+
+**On Windows** Vena leaves permissions to Windows. New files inherit access rights from their folder. If you use `--home`, `VENA_HOME`, `XDG_DATA_HOME` or `--account NAME=FOLDER`, choose a private location. To prepare a **new, empty** folder on an NTFS drive, run the following in PowerShell. Before logging in, check that the output shows only your account with full control.
+
+```powershell
+& {
+    $folder = New-Item -ItemType Directory -Path D:\vena -ErrorAction Stop
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $folder.FullName -AclObject $acl -ErrorAction Stop
+    (Get-Acl -LiteralPath $folder.FullName).Access
+}
+```
+
+For an existing account, check the permissions on the files themselves, especially `session.json` and `serve.token`. They may have their own access rules.
 
 | | |
 |---|---|

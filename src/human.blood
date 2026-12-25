@@ -29,6 +29,10 @@ pub fn now() -> Now needs { std.sys.Clock } {
     Now { ms: (t.ns / 1_000_000).to_u64(), zone_s: zone }
 }
 
+/// The lines after the first stand further in than anything else, so that nobody can write a line
+/// that looks like another message, or like the warning or the ID that belongs to one.
+priv fn inset(text: str) -> str { safe(text).replace("\n", "\n        ") }
+
 pub fn message_line(m: std.json.Cursor, n: Now) -> str {
     let marks = ""
     if flag_at(m, "edited") { marks.push(" (edited)") }
@@ -46,8 +50,8 @@ pub fn message_line(m: std.json.Cursor, n: Now) -> str {
     let head = "${when(number_at(m, "ts"), n.ms, n.zone_s)}  ${text_at(m, "sender")}"
     // Before the text, so that nobody reads one without the other.
     let doubt = doubt_of(m)
-    let warning = if doubt.is_empty() { "" } else { "UNVERIFIED: $doubt\n    " }
-    safe("$head  $warning${body_of(m)}$marks\n    ${text_at(m, "event_id")}\n")
+    let warning = if doubt.is_empty() { "" } else { "UNVERIFIED: ${one_line(doubt)}\n    " }
+    "${one_line(head)}  $warning${inset(body_of(m))}${one_line(marks)}\n    ${one_line(text_at(m, "event_id"))}\n"
 }
 
 pub fn room_line(r: std.json.Cursor) -> str {

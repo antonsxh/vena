@@ -67,5 +67,5 @@ pub fn list_accounts(base: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.St
         lines.push(one_line("$name  ${if user.is_empty() { "not logged in" } else { user }}"))
         lines.push("\n")
     }
-    say(if json { "{\"accounts\":[${std.text.join(rows, ",")}]}\n" } else { lines })
+    if json { say_json("{\"accounts\":[${std.text.join(rows, ",")}]}\n") } else { say(lines) }
 }

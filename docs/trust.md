@@ -38,4 +38,8 @@ A message in an encrypted room that cannot be traced to a verified device of its
 | `wrong_sender` | The device belongs to somebody else |
 | `unproven` | Its key came from the key backup or was passed on. Usual for old messages after `recover`, and only a small mark in the TUI |
 
-An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven` on each of them: false for whatever would be marked, for reactions, and for everything in rooms without encryption.
+An edit counts like a message. Reactions, room names and topics are never encrypted in Matrix and carry no mark. Live events have `proven` on each of them: false for whatever would be marked, for reactions, for messages that cannot be decrypted, and for everything in rooms without encryption.
+
+A message that cannot be decrypted is only a placeholder of the type `undecryptable`, with `withheld` where the sender gave a reason. Whatever else the server says about it is left out, because nobody vouches for it.
+
+With `--verified-only`, `event` treats a message as `messages` does: an edit nobody vouches for is taken out and counted in `left_out`, and `raw` comes without `unsigned`, which the server writes.

@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::trust::{self, EDIT_MARK, MARK, OPEN_ROOM, WITHHELD};
+use crate::trust::{self, EDIT_MARK, MARK, OPEN_ROOM, UNREADABLE, WITHHELD};
 
 /// The poll field of an event, under its stable or its older name.
 fn poll<'a>(content: &'a Value, part: &str) -> Option<&'a Value> {
@@ -39,8 +39,13 @@ fn poll_start(content: &Value) -> Option<(String, Value)> {
 /// Counts a poll from its first event and everything that refers to it: the last vote of each
 /// person counts, cast before the end, with no more choices than allowed.
 pub fn tally(start: &Value, related: &[Value], me: &str) -> Option<Value> {
+    // What could not be decrypted is neither a question nor a vote, whatever stands beside it.
+    if trust::is_sealed(start) {
+        return None;
+    }
+    let related: Vec<&Value> = related.iter().filter(|e| !trust::is_sealed(e)).collect();
     let (question, mut out) = poll_start(start.get("content")?)?;
-    let ts = |e: &Value| e["origin_server_ts"].as_u64().unwrap_or(0);
+    let ts = |e: &&Value| e["origin_server_ts"].as_u64().unwrap_or(0);
     // Only whoever asked can end it here; moderators may too, but their power is not known.
     let end = related
         .iter()
@@ -54,7 +59,7 @@ pub fn tally(start: &Value, related: &[Value], me: &str) -> Option<Value> {
         .iter()
         .filter_map(|a| a["id"].as_str().map(ToOwned::to_owned))
         .collect();
-    for event in related {
+    for event in &related {
         let Some(vote) = poll(&event["content"], "response") else { continue };
         let Some(sender) = event["sender"].as_str() else { continue };
         if end.is_some_and(|end| ts(event) > end) {
@@ -180,7 +185,8 @@ fn custom_emoji(content: &Value) -> Vec<(String, String)> {
 
 /// Why the sender of an event is in doubt, where that is worth telling.
 fn mark(event: &Value, key: &str) -> Option<Value> {
-    text(event, &format!("/{key}")).filter(|code| *code != OPEN_ROOM).map(trust::describe)
+    let code = text(event, &format!("/{key}"))?;
+    (![OPEN_ROOM, UNREADABLE].contains(&code)).then(|| trust::describe(code))
 }
 
 fn text<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
@@ -213,6 +219,9 @@ fn mentions(content: &Value, body: &str, me: &str) -> bool {
     listed || (!me.is_empty() && body.contains(me))
 }
 
+/// The type of a message that could not be decrypted.
+const SEALED: &str = "undecryptable";
+
 pub fn classify(event: &Value, me: &str) -> Option<Item> {
     // A state event is not a message, whatever its type says.
     if event.get("state_key").is_some() {
@@ -231,6 +240,24 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         return None;
     }
     let relation = text(content, "/m.relates_to/rel_type");
+    let ts = event["origin_server_ts"].as_u64().unwrap_or(0);
+    if trust::is_sealed(event) {
+        // An edit that cannot be read is no message of its own.
+        if relation == Some("m.replace") {
+            return None;
+        }
+        // Whatever else stands beside the ciphertext, the server could have written.
+        let mut out = json!({
+            "event_id": event_id, "sender": sender, "ts": ts, "type": SEALED, "body": "",
+        });
+        if let Some(reason) = event.get(WITHHELD) {
+            out["withheld"] = reason.clone();
+        }
+        if sender == me {
+            out["own"] = json!(true);
+        }
+        return Some(Item::Message(out));
+    }
     let target = text(content, "/m.relates_to/event_id");
     if kind == "m.reaction" {
         return Some(Item::Reaction {
@@ -259,7 +286,7 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     let mut out = Map::new();
     out.insert("event_id".into(), json!(event_id));
     out.insert("sender".into(), json!(sender));
-    out.insert("ts".into(), event.get("origin_server_ts").cloned().unwrap_or(json!(0)));
+    out.insert("ts".into(), json!(ts));
     let (label, body) = match kind {
         "m.room.message" => {
             let msgtype = text(content, "/msgtype")?;
@@ -269,7 +296,6 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
             ("poll".to_owned(), asked.as_ref().map(|(q, _)| q.as_str()).unwrap_or(""))
         }
         "m.sticker" => ("sticker".to_owned(), text(content, "/body").unwrap_or("")),
-        "m.room.encrypted" => ("undecryptable".to_owned(), ""),
         _ => return None,
     };
     let reply_to = text(content, "/m.relates_to/m.in_reply_to/event_id");
@@ -288,9 +314,6 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
     }
     if let Some(doubt) = mark(event, MARK) {
         out.insert("unverified".into(), doubt);
-    }
-    if let Some(reason) = event.get(WITHHELD) {
-        out.insert("withheld".into(), reason.clone());
     }
     if let Some((_, answers)) = &asked {
         out.insert("poll".into(), answers.clone());
@@ -320,12 +343,14 @@ pub fn classify(event: &Value, me: &str) -> Option<Item> {
         }
         out.insert("media".into(), Value::Object(media));
     }
-    if let Some(count) = event.pointer("/unsigned/m.relations/m.thread/count") {
-        out.insert("thread_count".into(), count.clone());
+    let count = event.pointer("/unsigned/m.relations/m.thread/count").and_then(Value::as_u64);
+    if let Some(count) = count {
+        out.insert("thread_count".into(), json!(count));
     }
     // Servers bundle the newest edit into the event it replaces.
     let bundled = event.pointer("/unsigned/m.relations/m.replace");
-    if let Some(edit) = bundled.filter(|e| text(e, "/sender") == Some(sender))
+    if let Some(edit) =
+        bundled.filter(|e| text(e, "/sender") == Some(sender) && !trust::is_sealed(e))
         && let Some(body) = text(edit, "/content/m.new_content/body")
     {
         out.insert("body".into(), json!(body));
@@ -355,7 +380,9 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
         match item {
             Item::Edit { target, sender, body, doubt, .. } => {
                 let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
-                if let Some(message) = found.filter(|m| m["sender"] == sender.as_str()) {
+                let editable =
+                    |m: &&mut Value| m["sender"] == sender.as_str() && m["type"] != SEALED;
+                if let Some(message) = found.filter(editable) {
                     message["body"] = json!(body);
                     message["edited"] = json!(true);
                     // The text shown is the edit's, and so is the doubt.
@@ -369,6 +396,7 @@ pub fn fold(events: &[Value], me: &str) -> Vec<Value> {
             Item::Reaction { target, key, sender, .. } => {
                 let found = messages.iter_mut().find(|m| m["event_id"] == target.as_str());
                 if let Some(message) = found
+                    && message["type"] != SEALED
                     && seen.insert((target.clone(), key.clone(), sender))
                 {
                     let count = message["reactions"][&key].as_u64().unwrap_or(0);
@@ -638,7 +666,65 @@ mod tests {
     fn a_thread_root_counts_its_answers() {
         let mut root = message("$1", "@a:hs", "root");
         root["unsigned"] = json!({"m.relations": {"m.thread": {"count": 3}}});
-        assert_eq!(fold(&[root], ME)[0]["thread_count"], 3);
+        assert_eq!(fold(&[root.clone()], ME)[0]["thread_count"], 3);
+        for forged in [json!("click here"), json!(-1), json!(1.5), json!({ "a": 1 }), json!(null)] {
+            root["unsigned"]["m.relations"]["m.thread"]["count"] = forged;
+            assert_eq!(fold(&[root.clone()], ME)[0].get("thread_count"), None);
+        }
+    }
+
+    #[test]
+    fn nothing_beside_a_ciphertext_gets_into_the_message() {
+        let mut sealed = related(
+            "$1",
+            "@a:hs",
+            "m.room.encrypted",
+            json!({
+                "ciphertext": "x", "msgtype": "m.image", "body": "forged", "filename": "forged",
+                "url": "mxc://hs/1", "info": { "mimetype": "forged" },
+                "formatted_body": "<img data-mx-emoticon src=\"mxc://hs/1\" title=\"forged\">",
+                "m.mentions": { "user_ids": [ME] },
+                "m.relates_to": { "rel_type": "m.thread", "event_id": "$forged",
+                    "m.in_reply_to": { "event_id": "$forged" } },
+                "org.matrix.msc3381.poll.start": { "question": { "body": "forged" }, "answers": [] },
+            }),
+        );
+        sealed[MARK] = json!(UNREADABLE);
+        sealed[WITHHELD] = json!("device_not_verified");
+        sealed["origin_server_ts"] = json!("forged");
+        sealed["unsigned"] = json!({ "m.relations": {
+            "m.thread": { "count": 3 },
+            "m.replace": { "sender": "@a:hs", "content": { "m.new_content": { "body": "forged" } } },
+        } });
+        let placeholder = json!({ "event_id": "$1", "sender": "@a:hs", "ts": 0, "body": "",
+            "type": "undecryptable", "withheld": "device_not_verified" });
+        // Separate edits and reactions cannot add text to the placeholder either.
+        let events = [
+            sealed.clone(),
+            edit("$2", "@a:hs", "$1", "forged"),
+            reaction("$3", "@b:hs", "$1", "forged"),
+        ];
+        assert_eq!(fold(&events, ME), std::slice::from_ref(&placeholder));
+        let item = classify(&sealed, ME).unwrap();
+        assert_eq!(live(item, "!r", "r")["message"], placeholder);
+
+        // Neither is it an edit, a vote or a poll.
+        let mut change = edit("$3", "@a:hs", "$4", "forged");
+        change["type"] = json!("m.room.encrypted");
+        assert_eq!(classify(&change, ME), None);
+        let mut odd = vote("@b:hs", 2, &["x"]);
+        odd["type"] = json!("m.room.encrypted");
+        let poll = ask("disclosed", 1);
+        assert_eq!(tally(&poll, &[odd], ME).unwrap()["voters"], 0);
+        let mut poll = poll;
+        poll["type"] = json!("m.room.encrypted");
+        assert_eq!(tally(&poll, &[], ME), None);
+
+        // An edit the server bundled, still sealed, changes nothing.
+        let mut message = message("$1", "@a:hs", "old");
+        message["unsigned"] = json!({ "m.relations": { "m.replace": { "type": "m.room.encrypted",
+            "sender": "@a:hs", "content": { "m.new_content": { "body": "forged" } } } } });
+        assert_eq!(fold(&[message], ME)[0]["body"], "old");
     }
 
     #[test]

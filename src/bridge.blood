@@ -85,9 +85,12 @@ pub fn call(op: str, args: str, policy: Policy) -> Reply needs { Bridge } {
     Reply.parse(taken(Bridge.call("{\"op\":${quote(op)},\"args\":$args,${caller(policy)}}")))
 }
 
-/// Starts `op` without waiting. The outcome comes from `next_event`, carrying `tag` (JSON).
-pub fn submit(tag: str, op: str, args: str, policy: Policy) needs { Bridge } {
-    let _ = Bridge.submit("{\"tag\":$tag,\"op\":${quote(op)},\"args\":$args,${caller(policy)}}")
+/// Starts `op` without waiting. The outcome comes from `next_event`, carrying `tag` (JSON). If the
+/// bridge does not take the request, nothing will come, and the failure to answer with is returned.
+/// It is stricter than `cursor`: half a character (`\ud800`), for example, is no text to it.
+pub fn submit(tag: str, op: str, args: str, policy: Policy) -> Option<Reply> needs { Bridge } {
+    let taken = Bridge.submit("{\"tag\":$tag,\"op\":${quote(op)},\"args\":$args,${caller(policy)}}")
+    if taken == 0 { .None } else { .Some(Reply.failure("invalid_args", "the arguments are not valid JSON, or hold text that is not valid Unicode")) }
 }
 
 pub fn follow(args: str, policy: Policy) needs { Bridge } {

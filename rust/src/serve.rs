@@ -35,7 +35,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
     time::{Sleep, sleep, timeout},
 };
 
@@ -189,6 +189,27 @@ fn admit(headers: &HeaderMap, hosts: &[String], token: &str) -> Result<(), (Stat
         ));
     }
     Ok(())
+}
+
+/// The events of several sources in one queue. It ends for all as soon as one source does, which is
+/// what each does when the queue is full: a client that went on with the rest would not notice what
+/// it misses. The sources end with the guard, too.
+fn merged<F>(
+    sources: Vec<impl FnOnce(mpsc::Sender<Value>) -> F>,
+) -> (mpsc::Receiver<Value>, AbortOnDrop)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel(BACKLOG);
+    let mut tasks = JoinSet::new();
+    for source in sources {
+        tasks.spawn(source(sender.clone()));
+    }
+    // Dropping the set ends whoever is left in it, and with the last sender the queue.
+    let task = tokio::spawn(async move {
+        tasks.join_next().await;
+    });
+    (receiver, AbortOnDrop(task.abort_handle()))
 }
 
 fn body(text: impl Into<Bytes>) -> Content {
@@ -419,14 +440,13 @@ impl Server {
             let error = OpError::new("busy", "too many streams and waiting requests are open");
             return refuse(StatusCode::SERVICE_UNAVAILABLE, &error);
         };
-        let (sender, receiver) = mpsc::channel::<Value>(BACKLOG);
-        let mut tasks = Vec::new();
+        let mut sources = Vec::new();
         for request in follow.as_array().into_iter().flatten() {
             let name = request["account"].as_str();
             let engine = self.engines.iter().find(|e| name.is_none_or(|name| e.name() == name));
             let Some(engine) = engine.cloned() else { continue };
-            let (request, sender) = (request.clone(), sender.clone());
-            let task = tokio::spawn(async move {
+            let request = request.clone();
+            sources.push(move |sender: mpsc::Sender<Value>| async move {
                 engine
                     .follow(request, |event| {
                         // Verifying and logging in are for the person, here as everywhere else.
@@ -436,13 +456,12 @@ impl Server {
                     })
                     .await;
             });
-            tasks.push(AbortOnDrop(task.abort_handle()));
         }
-        drop(sender);
+        let (receiver, task) = merged(sources);
         let closing = self.closing.subscribe();
-        let state = (receiver, closing, tasks, permit, true);
+        let state = (receiver, closing, task, permit, true);
         let frames =
-            stream::unfold(state, |(mut receiver, mut closing, tasks, permit, first)| async move {
+            stream::unfold(state, |(mut receiver, mut closing, task, permit, first)| async move {
                 // Something at once, so that the client sees that it is connected.
                 let text = if first {
                     ": connected\n\n".to_owned()
@@ -457,7 +476,7 @@ impl Server {
                     }
                 };
                 let frame = Ok::<_, Infallible>(Frame::data(Bytes::from(text)));
-                Some((frame, (receiver, closing, tasks, permit, false)))
+                Some((frame, (receiver, closing, task, permit, false)))
             });
         answer(StatusCode::OK, "text/event-stream", StreamBody::new(frames).boxed_unsync())
     }
@@ -621,6 +640,40 @@ mod tests {
         for origin in ["https://evil.example", "null", "http://127.0.0.1:9999", "file://"] {
             assert_eq!(check(&[HOST, GOOD, ("origin", origin)]), 403, "{origin}");
         }
+    }
+
+    #[tokio::test]
+    async fn one_account_that_overflows_ends_the_stream_of_all() {
+        type Source = Pin<Box<dyn Future<Output = ()> + Send>>;
+        type Begin = Box<dyn FnOnce(mpsc::Sender<Value>) -> Source>;
+        let gone = Arc::new(());
+        let quiet = |held: Arc<()>| -> Begin {
+            Box::new(move |sender| {
+                Box::pin(async move {
+                    let _held = (held, sender);
+                    std::future::pending().await
+                })
+            })
+        };
+        let busy: Begin = Box::new(|sender| {
+            Box::pin(async move { while sender.try_send(json!({ "account": "busy" })).is_ok() {} })
+        });
+        let soon = Duration::from_secs(10);
+        let (mut receiver, _task) = merged(vec![quiet(gone.clone()), busy, quiet(gone.clone())]);
+        // What fitted in still arrives, and then nothing more, also not from the quiet accounts.
+        let mut count = 0;
+        while timeout(soon, receiver.recv()).await.expect("the stream stays open").is_some() {
+            count += 1;
+        }
+        assert_eq!(count, BACKLOG);
+        assert_eq!(Arc::strong_count(&gone), 1, "a source is still running");
+
+        // A client that leaves ends them as well.
+        let (mut receiver, task) = merged(vec![quiet(gone.clone()), quiet(gone.clone())]);
+        assert!(timeout(Duration::from_millis(50), receiver.recv()).await.is_err());
+        drop(task);
+        assert!(timeout(soon, receiver.recv()).await.unwrap().is_none());
+        assert_eq!(Arc::strong_count(&gone), 1);
     }
 
     #[test]

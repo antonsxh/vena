@@ -23,6 +23,9 @@ pub const EDIT_MARK: &str = "vena.unverified_edit";
 pub const WITHHELD: &str = "vena.withheld";
 /// The mark of everything in a room without encryption, where it would say nothing new.
 pub const OPEN_ROOM: &str = "open_room";
+/// The mark of what could not be decrypted. Nothing in it is proven, not even that its sender wrote
+/// it, but all a reader gets to see is a placeholder, which needs no warning.
+pub const UNREADABLE: &str = "unreadable";
 
 /// The mark for how an event was decrypted, or nothing when a device signed by its owner sent it.
 fn doubt(state: &VerificationState) -> Option<&'static str> {
@@ -73,13 +76,30 @@ pub fn is_doubtful(event: &Value) -> bool {
     event.get(MARK).is_some()
 }
 
-/// Refuses a single event that a strict caller asked for.
-pub fn allow(policy: &Value, event: Value) -> Result<Value, OpError> {
-    if strict(policy) && is_doubtful(&event) {
+/// Refuses a single event that a strict caller asked for, or takes a doubtful edit out of it.
+pub fn allow(policy: &Value, mut event: Value) -> Result<Value, OpError> {
+    if !strict(policy) {
+        return Ok(event);
+    }
+    if is_doubtful(&event) {
         return Err(OpError::new("denied", "the sender of this message is not verified")
             .hint("this server leaves such messages out (--verified-only)"));
     }
+    drop_doubtful_edit(&mut event);
     Ok(event)
+}
+
+/// Takes out the edit that the server bundled into an event, if its sender is in doubt, and says
+/// whether it did.
+pub fn drop_doubtful_edit(event: &mut Value) -> bool {
+    let doubtful = event.as_object_mut().is_some_and(|fields| fields.remove(EDIT_MARK).is_some());
+    if doubtful
+        && let Some(relations) =
+            event.pointer_mut("/unsigned/m.relations").and_then(Value::as_object_mut)
+    {
+        relations.remove("m.replace");
+    }
+    doubtful
 }
 
 /// Takes out what a strict caller must not see, and counts the messages and edits among it.
@@ -99,14 +119,7 @@ pub fn sift(policy: &Value, events: Vec<Value>, left_out: &mut u64) -> Vec<Value
             }
             continue;
         }
-        if event.get(EDIT_MARK).is_some() {
-            *left_out += 1;
-            if let Some(relations) =
-                event.pointer_mut("/unsigned/m.relations").and_then(Value::as_object_mut)
-            {
-                relations.remove("m.replace");
-            }
-        }
+        *left_out += u64::from(drop_doubtful_edit(&mut event));
         out.push(event);
     }
     out
@@ -122,17 +135,38 @@ pub fn unmarked(mut event: Value) -> Value {
     event
 }
 
+/// The raw event as a caller may see it. The server writes `unsigned` as it likes, so a strict
+/// caller gets none of it, and no content that is said to be deleted.
+pub fn raw(policy: &Value, event: Value) -> Value {
+    let mut event = unmarked(event);
+    if strict(policy)
+        && let Some(fields) = event.as_object_mut()
+        && let Some(unsigned) = fields.remove("unsigned")
+        && unsigned.get("redacted_because").is_some()
+    {
+        fields.insert("content".into(), json!({}));
+    }
+    event
+}
+
+/// Whether an event is still sealed. What stands beside its ciphertext is not part of it: the
+/// server could have written that.
+pub fn is_sealed(event: &Value) -> bool {
+    event["type"] == "m.room.encrypted" && event.get("state_key").is_none()
+}
+
 /// The mark an event brings along by itself, before anything is known about the people.
 fn first_look(event: &TimelineEvent, value: &Value) -> Option<&'static str> {
+    let deleted = value.pointer("/unsigned/redacted_because").is_some();
     match &event.kind {
+        // What is left of a deleted message has nothing more to read.
+        _ if is_sealed(value) => (!deleted).then_some(UNREADABLE),
+        TimelineEventKind::UnableToDecrypt { .. } => Some(UNREADABLE),
         TimelineEventKind::Decrypted(event) => doubt(&event.encryption_info.verification_state),
-        // It has nothing to read, so there is nothing to doubt.
-        TimelineEventKind::UnableToDecrypt { .. } => None,
         TimelineEventKind::PlainText { .. } => {
             // The state of a room is never encrypted, and neither are deletions.
-            let open = value.get("state_key").is_some()
-                || matches!(value["type"].as_str(), Some("m.room.redaction" | "m.room.encrypted"))
-                || value.pointer("/unsigned/redacted_because").is_some();
+            let open =
+                value.get("state_key").is_some() || value["type"] == "m.room.redaction" || deleted;
             (!open).then_some("not_encrypted")
         }
     }
@@ -271,6 +305,53 @@ mod tests {
         assert_eq!(kept[1].pointer("/unsigned/m.relations/m.replace"), None);
         assert_eq!(allow(&policy, events().remove(1)).unwrap_err().code, "denied");
         assert!(allow(&policy, events().remove(0)).is_ok());
+        // A single event is treated like one in a list.
+        assert_eq!(allow(&policy, events().remove(3)).unwrap(), kept[1]);
+        assert_eq!(allow(&json!({}), events().remove(3)).unwrap(), events()[3]);
+    }
+
+    #[test]
+    fn a_strict_caller_gets_nothing_the_server_added() {
+        let event = json!({ "type": "m.room.message", "content": { "body": "x" }, MARK: "a",
+            "unsigned": { "m.relations": { "m.thread": { "count": "forged" } } } });
+        let policy = json!({ "verified": true });
+        let bare = json!({ "type": "m.room.message", "content": { "body": "x" } });
+        assert_eq!(raw(&policy, event.clone()), bare);
+        assert_eq!(raw(&Value::Null, event.clone()), unmarked(event));
+        let deleted = json!({ "type": "m.room.message", "content": { "body": "forged" },
+            "unsigned": { "redacted_because": {} } });
+        assert_eq!(raw(&policy, deleted), json!({ "type": "m.room.message", "content": {} }));
+    }
+
+    #[test]
+    fn what_cannot_be_decrypted_is_not_proven() {
+        use matrix_sdk::{deserialized_responses::UnableToDecryptInfo, ruma::serde::Raw};
+        let look = |value: Value, sealed: bool| {
+            let raw = Raw::new(&value).unwrap().cast_unchecked();
+            let event = if sealed {
+                let reason = UnableToDecryptReason::MissingMegolmSession { withheld_code: None };
+                TimelineEvent::from_utd(raw, UnableToDecryptInfo { session_id: None, reason })
+            } else {
+                TimelineEvent::from_plaintext(raw)
+            };
+            first_look(&event, &value)
+        };
+        let event = |kind: &str| {
+            json!({ "type": kind, "event_id": "$1", "sender": "@a:hs", "origin_server_ts": 1,
+                "content": { "body": "forged" } })
+        };
+        assert_eq!(look(event("m.room.encrypted"), true), Some(UNREADABLE));
+        assert_eq!(look(event("m.room.encrypted"), false), Some(UNREADABLE));
+        assert_eq!(look(event("m.room.message"), true), Some(UNREADABLE));
+        assert_eq!(look(event("m.room.message"), false), Some("not_encrypted"));
+        let mut deleted = event("m.room.encrypted");
+        deleted["unsigned"] = json!({ "redacted_because": {} });
+        assert_eq!(look(deleted, false), None);
+        let mut sealed = event("m.room.encrypted");
+        sealed[MARK] = json!(UNREADABLE);
+        let mut left_out = 0;
+        assert!(sift(&json!({ "verified": true }), vec![sealed], &mut left_out).is_empty());
+        assert_eq!(left_out, 1);
     }
 
     #[test]

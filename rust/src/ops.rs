@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -175,14 +175,7 @@ impl<'a> Args<'a> {
     }
 
     pub fn find_room(&self, session: &Session, name: &str) -> Result<Room, OpError> {
-        let room = resolve(session, name)?;
-        if !room_allowed(self.policy, room.room_id().as_str()) {
-            return Err(OpError::new(
-                "denied",
-                format!("`{name}` is outside the rooms this server may use"),
-            ));
-        }
-        Ok(room)
+        resolve(session, self.policy, name)
     }
 
     /// Joining, creating and leaving change which rooms there are.
@@ -196,6 +189,9 @@ impl<'a> Args<'a> {
     /// A path the policy allows. `existing` paths are resolved whole, new ones by their folder.
     pub fn path(&self, path: &str, existing: bool) -> Result<PathBuf, OpError> {
         let path = Path::new(path);
+        if let Some(root) = self.policy["root"].as_str() {
+            return within(Path::new(root), path, existing);
+        }
         let fail = |e: std::io::Error| OpError::new("io", format!("{}: {e}", path.display()));
         let real = if existing {
             path.canonicalize().map_err(fail)?
@@ -204,18 +200,94 @@ impl<'a> Args<'a> {
             let folder = path.parent().unwrap_or(Path::new("/"));
             folder.canonicalize().map_err(fail)?.join(name)
         };
-        if let Some(root) = self.policy["root"].as_str() {
-            let root = Path::new(root).canonicalize().map_err(fail)?;
-            if !real.starts_with(&root) {
-                return Err(OpError::new(
-                    "denied",
-                    format!("{} is outside {}", real.display(), root.display()),
-                ));
-            }
-        }
         // Windows spells a canonical path `\\?\C:\...`, which many programs do not understand.
         Ok(dunce::simplified(&real).to_path_buf())
     }
+}
+
+/// The path without `.` and `..`, by its words alone, or nothing where a part of it could lead
+/// somewhere else once it is put behind another folder.
+fn plain(path: &Path) -> Option<PathBuf> {
+    // Keep relative paths relative to the process's working directory, as canonicalize does.
+    // Drive-relative and rooted paths without a drive have different rules on Windows.
+    let mut out = if path.is_absolute() {
+        PathBuf::new()
+    } else if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return None;
+    } else {
+        std::env::current_dir().ok()?
+    };
+    for part in dunce::simplified(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            // `C:x` starts over at another drive, and `x:y` is a hidden stream of `x`.
+            Component::Normal(name)
+                if cfg!(windows) && name.to_string_lossy().contains(['/', '\\', ':']) =>
+            {
+                return None;
+            }
+            _ => out.push(part),
+        }
+    }
+    out.is_absolute().then_some(out)
+}
+
+/// What comes after `root` in `path`, both of them plain, or nothing when it is elsewhere.
+fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+    let same = |a: Component, b: Component| {
+        let lower = |part: Component| part.as_os_str().to_string_lossy().to_lowercase();
+        a == b || (cfg!(windows) && lower(a) == lower(b))
+    };
+    let mut parts = path.components();
+    for part in root.components() {
+        if !same(part, parts.next()?) {
+            return None;
+        }
+    }
+    Some(parts.as_path().to_owned())
+}
+
+/// `path` as it really is, if that is inside `root`. A path that is written as being elsewhere is
+/// refused before anything asks the system about it: the answer would tell whether it exists, and
+/// on Windows a path can name another computer, which would be asked with the user's credentials.
+fn within(root: &Path, path: &Path, existing: bool) -> Result<PathBuf, OpError> {
+    let denied =
+        || OpError::new("denied", format!("{} is outside {}", path.display(), root.display()));
+    let fail = |e: std::io::Error| OpError::new("io", format!("{}: {e}", path.display()));
+    let wanted = plain(path).ok_or_else(denied)?;
+    let real_root =
+        root.canonicalize().map_err(|e| OpError::new("io", format!("{}: {e}", root.display())))?;
+    // By the name it was given, or by the one it really has.
+    let rest = plain(root)
+        .and_then(|root| below(&root, &wanted))
+        .or_else(|| below(dunce::simplified(&real_root), &wanted))
+        .ok_or_else(denied)?;
+    let mut parts: Vec<Component> = rest.components().collect();
+    let name = if existing {
+        None
+    } else {
+        Some(parts.pop().ok_or_else(|| OpError::invalid("`path` names no file"))?)
+    };
+    let mut real = real_root.clone();
+    for part in parts {
+        real.push(part);
+        if real.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            // A link to nowhere is refused like one to somewhere else.
+            real = real.canonicalize().map_err(|_| denied())?;
+            if !real.starts_with(&real_root) {
+                return Err(denied());
+            }
+        }
+    }
+    let mut real = real.canonicalize().map_err(fail)?;
+    if !real.starts_with(&real_root) {
+        return Err(denied());
+    }
+    real.extend(name);
+    Ok(dunce::simplified(&real).to_path_buf())
 }
 
 pub fn room_allowed(policy: &Value, room_id: &str) -> bool {
@@ -223,6 +295,11 @@ pub fn room_allowed(policy: &Value, room_id: &str) -> bool {
         Some(rooms) => rooms.iter().any(|r| r == room_id),
         None => true,
     }
+}
+
+/// The room IDs among `ids` that a caller may know of.
+fn allowed_only<'a>(policy: &Value, ids: &'a [String]) -> Vec<&'a str> {
+    ids.iter().map(String::as_str).filter(|id| room_allowed(policy, id)).collect()
 }
 
 /// Whether a live event may reach the caller that asked for `request`.
@@ -244,16 +321,43 @@ fn user(id: &str) -> Result<OwnedUserId, OpError> {
         .map_err(|_| OpError::invalid(format!("`{id}` is not a user ID (like @name:server)")))
 }
 
-/// Finds a room by ID, alias, `@user` of a direct chat, or name. Never guesses between two.
-fn resolve(session: &Session, name: &str) -> Result<Room, OpError> {
+fn outside(name: &str) -> OpError {
+    OpError::new("denied", format!("`{name}` is outside the rooms this server may use"))
+}
+
+/// Which of the rooms, given as ID and name, are called `name`: exactly, or else but for upper and
+/// lower case. Rooms the policy does not allow neither count nor show.
+fn called(policy: &Value, rooms: &[(String, Option<String>)], name: &str) -> Vec<usize> {
+    let find = |fits: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        let fits = |(id, called): &(String, Option<String>)| {
+            room_allowed(policy, id) && called.as_deref().is_some_and(fits)
+        };
+        rooms.iter().enumerate().filter(|(_, room)| fits(room)).map(|(at, _)| at).collect()
+    };
+    let exact = find(&|called| called == name);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let lower = name.to_lowercase();
+    find(&|called| called.to_lowercase() == lower)
+}
+
+/// Finds a room by ID, alias, `@user` of a direct chat, or name, among those the policy allows.
+/// Never guesses between two.
+fn resolve(session: &Session, policy: &Value, name: &str) -> Result<Room, OpError> {
     let missing = || {
         OpError::new("not_found", format!("no room `{name}`"))
             .hint("`rooms` lists the rooms; join others by alias first")
     };
     if let Ok(id) = <&RoomId>::try_from(name) {
+        // Without saying whether there is such a room.
+        if !room_allowed(policy, name) {
+            return Err(outside(name));
+        }
         return session.client.get_room(id).ok_or_else(missing);
     }
-    let rooms = session.client.rooms();
+    let allowed = |room: &Room| room_allowed(policy, room.room_id().as_str());
+    let rooms: Vec<Room> = session.client.rooms().into_iter().filter(allowed).collect();
     if let Ok(alias) = <&RoomAliasId>::try_from(name) {
         let found = rooms.into_iter().find(|r| {
             r.canonical_alias().is_some_and(|a| a == alias)
@@ -262,19 +366,16 @@ fn resolve(session: &Session, name: &str) -> Result<Room, OpError> {
         return found.ok_or_else(missing);
     }
     if name.starts_with('@') {
-        return session.client.get_dm_room(&user(name)?).ok_or_else(|| {
+        return session.client.get_dm_rooms(&user(name)?).find(allowed).ok_or_else(|| {
             missing().hint("there is no direct chat with this user yet: `create` one with `direct`")
         });
     }
-    let named = |room: &Room| room.cached_display_name().map(|n| n.to_string());
     let open: Vec<Room> = rooms.into_iter().filter(|r| r.state() != RoomState::Left).collect();
-    let exact: Vec<&Room> = open.iter().filter(|r| named(r).as_deref() == Some(name)).collect();
-    let lower = name.to_lowercase();
-    let matches = if exact.is_empty() {
-        open.iter().filter(|r| named(r).is_some_and(|n| n.to_lowercase() == lower)).collect()
-    } else {
-        exact
-    };
+    let names: Vec<(String, Option<String>)> = open
+        .iter()
+        .map(|r| (r.room_id().to_string(), r.cached_display_name().map(|n| n.to_string())))
+        .collect();
+    let matches: Vec<&Room> = called(policy, &names, name).iter().map(|at| &open[*at]).collect();
     match matches.as_slice() {
         [] => Err(missing()),
         [room] => Ok((*room).clone()),
@@ -686,8 +787,10 @@ async fn rooms(s: &Session, args: &Args<'_>) -> OpResult {
             continue;
         }
         let mut summary = summary(s, &room).await;
-        summary["spaces"] =
-            json!(parents.get(room.room_id().as_str()).cloned().unwrap_or_default());
+        summary["spaces"] = json!(allowed_only(
+            args.policy,
+            parents.get(room.room_id().as_str()).map(Vec::as_slice).unwrap_or_default(),
+        ));
         let unread = summary["unread"] != json!(0) || room.state() == RoomState::Invited;
         let named = |key: &str, text: &str| {
             summary[key].as_str().is_some_and(|value| value.to_lowercase().contains(text))
@@ -750,16 +853,13 @@ fn servers_of(children: &[Value]) -> HashMap<String, Vec<String>> {
 async fn space(s: &Session, args: &Args<'_>) -> OpResult {
     let name = args.need("room")?;
     // A space inside another one can be looked into without joining it.
-    let (id, known) = match (<&RoomId>::try_from(name), resolve(s, name)) {
+    let (id, known) = match (<&RoomId>::try_from(name), resolve(s, args.policy, name)) {
         (_, Ok(room)) => (room.room_id().to_owned(), Some(room)),
         (Ok(id), Err(_)) => (id.to_owned(), None),
         (_, Err(error)) => return Err(error),
     };
     if !room_allowed(args.policy, id.as_str()) {
-        return Err(OpError::new(
-            "denied",
-            format!("`{name}` is outside the rooms this server may use"),
-        ));
+        return Err(outside(name));
     }
     let not_space = || OpError::invalid("this room is not a space");
     if known.as_ref().is_some_and(|room| !room.is_space()) {
@@ -1224,6 +1324,20 @@ async fn history(
     room: &Room,
     limit: u64,
     before: Option<&str>,
+    early: Option<Page>,
+    policy: &Value,
+    left_out: &mut u64,
+) -> Result<(Vec<Value>, Option<String>), OpError> {
+    let (events, from) = events_back(s, room, limit, before, early, policy, left_out).await?;
+    Ok((timeline::fold(&events, &s.me), from))
+}
+
+/// The events that make up `limit` messages, oldest first, and the token for the ones before them.
+async fn events_back(
+    s: &Session,
+    room: &Room,
+    limit: u64,
+    before: Option<&str>,
     mut early: Option<Page>,
     policy: &Value,
     left_out: &mut u64,
@@ -1249,7 +1363,7 @@ async fn history(
         }
     }
     events.reverse();
-    Ok((timeline::fold(&events, &s.me), from))
+    Ok((events, from))
 }
 
 async fn messages(s: &Session, args: &Args<'_>, early: Option<(OwnedRoomId, Page)>) -> OpResult {
@@ -1289,9 +1403,13 @@ async fn messages(s: &Session, args: &Args<'_>, early: Option<(OwnedRoomId, Page
 
 async fn event(s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.room(s)?;
-    let raw = fetch(&room, &args.need_event("event")?, args.policy).await?;
-    let message = timeline::fold(std::slice::from_ref(&raw), &s.me).pop();
-    Ok(json!({ "room_id": room.room_id(), "message": message, "raw": trust::unmarked(raw) }))
+    let whole = fetch(&room, &args.need_event("event")?, &Value::Null).await?;
+    let left_out = u64::from(whole.get(trust::EDIT_MARK).is_some());
+    let event = trust::allow(args.policy, whole)?;
+    let message = timeline::fold(std::slice::from_ref(&event), &s.me).pop();
+    let raw = trust::raw(args.policy, event);
+    let out = json!({ "room_id": room.room_id(), "message": message, "raw": raw });
+    Ok(with_left_out(args.policy, out, left_out))
 }
 
 /// What `inbox` says about one room.
@@ -1352,6 +1470,28 @@ async fn inbox(s: &Session, args: &Args<'_>) -> OpResult {
     Ok(json!({ "rooms": out, "invites": invites }))
 }
 
+/// The first message after `cursor` that `fits`, or nothing when `cursor` is not there. `all` is
+/// everything there is, where the cursor is found even if the caller must not see it. The answer
+/// comes from `shown`, which is made of nothing else than what the caller may see.
+fn next_after<'a>(
+    all: &[Value],
+    shown: &'a [Value],
+    cursor: &str,
+    fits: impl Fn(&Value) -> bool,
+    left_out: &mut u64,
+) -> Option<Option<&'a Value>> {
+    let at = all.iter().position(|m| m["event_id"] == cursor)?;
+    for message in &all[at + 1..] {
+        let found = shown.iter().find(|m| m["event_id"] == message["event_id"]);
+        if let Some(found) = found.filter(|m| fits(m)) {
+            return Some(Some(found));
+        }
+        // It would have been the answer to a caller who sees everything.
+        *left_out += u64::from(fits(message));
+    }
+    Some(None)
+}
+
 async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     let room = args.str("room").map(|name| args.find_room(s, name)).transpose()?;
     let want = Want {
@@ -1368,25 +1508,22 @@ async fn wait(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
     if let Some(after) = args.event("after")? {
         let room = room.ok_or_else(|| OpError::invalid("`after` needs `room`"))?;
         // Read whole, because `after` may itself be a message that is left out.
-        let (messages, _) =
-            history(s, &room, MAX_LIMIT, None, None, &Value::Null, &mut left_out).await?;
-        let open = trust::strict(args.policy) && !room.encryption_state().is_encrypted();
-        let hidden = |message: &Value| {
-            open || (trust::strict(args.policy) && message.get("unverified").is_some())
-        };
-        let Some(at) = messages.iter().position(|m| m["event_id"] == after.as_str()) else {
+        let (events, _) =
+            events_back(s, &room, MAX_LIMIT, None, None, &Value::Null, &mut 0).await?;
+        let all = timeline::fold(&events, &s.me);
+        let sifted = trust::strict(args.policy)
+            .then(|| timeline::fold(&trust::sift(args.policy, events, &mut 0), &s.me));
+        let shown = sifted.as_ref().unwrap_or(&all);
+        let room_id = room.room_id().as_str();
+        let fits = |message: &Value| want.matches(room_id, message);
+        let Some(found) = next_after(&all, shown, after.as_str(), fits, &mut left_out) else {
             return Err(OpError::new(
                 "not_found",
                 format!("`{after}` is not among the last {MAX_LIMIT} messages"),
             )
             .hint("read `messages` and pass the newest event ID"));
         };
-        let room_id = room.room_id().as_str();
-        for found in messages[at + 1..].iter().filter(|m| want.matches(room_id, m)) {
-            if hidden(found) {
-                left_out += 1;
-                continue;
-            }
+        if let Some(found) = found {
             return Ok(
                 json!({ "room_id": room_id, "room_name": room_name(&room).await, "message": found }),
             );
@@ -1605,9 +1742,31 @@ fn sticker(event: &Value) -> Option<(String, MediaSource)> {
 }
 
 fn attachment(mut event: Value) -> Result<MessageType, OpError> {
+    if trust::is_sealed(&event) {
+        return Err(OpError::invalid("this message cannot be decrypted"));
+    }
     serde_json::from_value::<RoomMessageEventContent>(event["content"].take())
         .map(|message| message.msgtype)
         .map_err(|_| OpError::invalid("this event has no file attached"))
+}
+
+/// Where to save a file called `name`: in the folder or as the file that `path` names, or in the
+/// usual folder.
+fn save_as(args: &Args<'_>, name: &str, data_dir: &Path) -> Result<PathBuf, OpError> {
+    let Some(path) = args.str("path") else {
+        let folder = match args.policy["root"].as_str() {
+            Some(root) => PathBuf::from(root),
+            None => data_dir.join("downloads"),
+        };
+        std::fs::create_dir_all(&folder)?;
+        return args.path(&folder.join(name).to_string_lossy(), false);
+    };
+    // Whether it is a folder is asked only of what may be looked at.
+    match args.path(path, true) {
+        Ok(folder) if folder.is_dir() => args.path(&folder.join(name).to_string_lossy(), false),
+        Err(error) if error.code == "denied" => Err(error),
+        _ => args.path(path, false),
+    }
 }
 
 async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
@@ -1623,19 +1782,7 @@ async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
             _ => return Err(OpError::invalid("this event has no file attached")),
         },
     };
-    let path = match args.str("path") {
-        Some(path) if Path::new(path).is_dir() => Path::new(path).join(safe_name(&name)),
-        Some(path) => PathBuf::from(path),
-        None => {
-            let folder = match args.policy["root"].as_str() {
-                Some(root) => PathBuf::from(root),
-                None => host.data_dir.join("downloads"),
-            };
-            std::fs::create_dir_all(&folder)?;
-            folder.join(safe_name(&name))
-        }
-    };
-    let path = args.path(&path.to_string_lossy(), false)?;
+    let path = save_as(args, &safe_name(&name), &host.data_dir)?;
     let request = MediaRequestParameters { source, format: MediaFormat::File };
     let data = s.client.media().get_media_content(&request, false).await?;
     write_new(&path, &data, args.flag("overwrite"))?;
@@ -1815,6 +1962,76 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_looked_for_only_among_the_rooms_allowed() {
+        let room = |id: &str, name: &str| (id.to_owned(), Some(name.to_owned()));
+        let rooms = [
+            room("!a:hs", "Team"),
+            room("!b:hs", "Team"),
+            room("!c:hs", "team"),
+            room("!d:hs", "Other"),
+            ("!e:hs".to_owned(), None),
+        ];
+        let limited = |ids: &[&str]| json!({ "rooms": ids });
+        assert_eq!(called(&json!({}), &rooms, "Team"), [0, 1]);
+        // A namesake elsewhere does not make the name ambiguous, nor does it show.
+        assert_eq!(called(&limited(&["!b:hs"]), &rooms, "Team"), [1]);
+        assert_eq!(called(&limited(&["!a:hs", "!b:hs", "!d:hs"]), &rooms, "Team"), [0, 1]);
+        // It does not take the place of one that is spelled differently, either.
+        assert_eq!(called(&limited(&["!c:hs"]), &rooms, "Team"), [2]);
+        assert!(called(&limited(&["!d:hs"]), &rooms, "Team").is_empty());
+        assert!(called(&limited(&[]), &rooms, "Team").is_empty());
+        let spaces = ["!a:hs".to_owned(), "!s:hs".to_owned()];
+        assert_eq!(allowed_only(&limited(&["!a:hs"]), &spaces), ["!a:hs"]);
+        assert_eq!(allowed_only(&json!({}), &spaces), ["!a:hs", "!s:hs"]);
+    }
+
+    #[test]
+    fn waiting_after_a_message_goes_by_what_the_caller_may_see() {
+        let policy = json!({ "verified": true });
+        let message = |id: &str, body: &str| {
+            json!({ "type": "m.room.message", "event_id": id, "sender": "@a:hs",
+                "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": body } })
+        };
+        let doubtful = |mut event: Value| {
+            event[trust::MARK] = json!("not_encrypted");
+            event
+        };
+        let mut change = message("$edit", "* forged");
+        change["content"]["m.new_content"] = json!({ "body": "forged" });
+        change["content"]["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": "$2" });
+        let reaction = json!({ "type": "m.reaction", "event_id": "$r", "sender": "@b:hs",
+            "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$2",
+                "key": "forged" } } });
+        let events = vec![
+            doubtful(message("$0", "clear")),
+            doubtful(message("$1", "clear too")),
+            message("$2", "good"),
+            doubtful(change),
+            doubtful(reaction),
+        ];
+        let all = timeline::fold(&events, "@me:hs");
+        let shown = timeline::fold(&trust::sift(&policy, events, &mut 0), "@me:hs");
+        let ask = |shown, cursor: &str, text: &str| {
+            let mut left_out = 0;
+            let fits = |m: &Value| m["body"].as_str().unwrap().contains(text);
+            let found = next_after(&all, shown, cursor, fits, &mut left_out);
+            (found.map(|m| m.cloned()), left_out)
+        };
+        // The cursor may be one of the messages left out. The answer is as `messages` shows it,
+        // without the edit and the reaction that nobody vouches for.
+        let good = json!({ "event_id": "$2", "sender": "@a:hs", "ts": 1, "type": "text",
+            "body": "good" });
+        assert_eq!(ask(&shown, "$0", ""), (Some(Some(good)), 1));
+        assert_eq!(ask(&shown, "$1", "forged"), (Some(None), 1));
+        assert_eq!(ask(&shown, "$2", ""), (Some(None), 0));
+        assert_eq!(ask(&shown, "$gone", ""), (None, 0));
+        let (found, left_out) = ask(&all, "$1", "");
+        let found = found.flatten().unwrap();
+        assert_eq!((&found["body"], left_out), (&json!("forged"), 0));
+        assert_eq!(found["reactions"], json!({ "forged": 1 }));
+    }
+
+    #[test]
     fn a_space_says_through_which_servers_its_rooms_are_reached() {
         let children = [
             json!({ "state_key": "!a:hs", "content": { "via": ["hs", 7, "other"] } }),
@@ -1824,6 +2041,16 @@ mod tests {
         let servers = servers_of(&children);
         assert_eq!(servers.len(), 1);
         assert_eq!(servers["!a:hs"], ["hs", "other"]);
+    }
+
+    #[test]
+    fn relative_file_limits_and_paths_still_work() {
+        let root = Path::new("src");
+        let path = Path::new("./src/ops.rs");
+        let real = dunce::canonicalize(path).unwrap();
+        assert_eq!(within(root, path, true).unwrap(), real);
+        assert_eq!(within(root, path, false).unwrap(), real);
+        assert_eq!(within(root, Path::new("src/../Cargo.toml"), true).unwrap_err().code, "denied");
     }
 
     #[test]
@@ -1842,6 +2069,85 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(path(root.join("link"), true).unwrap_err().code, "denied");
         assert_eq!(path(base.join("new.txt"), false).unwrap_err().code, "denied");
+
+        // What is elsewhere gets the same answer whether or not it is there.
+        for existing in [true, false] {
+            for (there, missing) in [
+                (base.join("secret"), base.join("nothing")),
+                (root.join("../secret"), root.join("../nothing")),
+                (base.join("secret/x"), base.join("nothing/x")),
+                (base.clone(), base.join("nothing/nothing")),
+                (base.join("root/../secret"), base.join("rooted")),
+            ] {
+                let answer = |p: PathBuf| {
+                    let error = path(p.clone(), existing).unwrap_err();
+                    (error.code, error.message.replacen(&*p.to_string_lossy(), "PATH", 1))
+                };
+                assert_eq!(answer(there.clone()), answer(missing));
+                assert_eq!(answer(there).0, "denied");
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(base.join("nothing"), root.join("dangling")).unwrap();
+            symlink(&base, root.join("out")).unwrap();
+            for link in ["dangling", "out", "out/secret", "out/nothing", "out/no/thing"] {
+                assert_eq!(path(root.join(link), true).unwrap_err().code, "denied", "{link}");
+            }
+            for link in ["out/secret", "out/nothing", "dangling/x"] {
+                assert_eq!(path(root.join(link), false).unwrap_err().code, "denied", "{link}");
+            }
+        }
+        #[cfg(windows)]
+        for elsewhere in [
+            r"\\127.0.0.1\share\x",
+            r"//127.0.0.1/share/x",
+            r"\\?\UNC\127.0.0.1\share\x",
+            r"\\.\pipe\x",
+            r"Z:\x",
+        ] {
+            for existing in [true, false] {
+                assert_eq!(path(elsewhere.into(), existing).unwrap_err().code, "denied");
+            }
+        }
+
+        // What is inside works by every name the folder has, and what is missing there may be said.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), "x").unwrap();
+        let real = dunce::canonicalize(&root).unwrap();
+        assert_eq!(path(root.join("sub/a.txt"), true).unwrap(), real.join("sub/a.txt"));
+        assert_eq!(path(real.join("sub/a.txt"), true).unwrap(), real.join("sub/a.txt"));
+        assert_eq!(path(root.join("sub/./../sub/b.txt"), false).unwrap(), real.join("sub/b.txt"));
+        assert_eq!(path(root.join("nothing"), true).unwrap_err().code, "io");
+        assert_eq!(path(root.join("nothing/x"), false).unwrap_err().code, "io");
+        assert_eq!(path(root.clone(), true).unwrap(), real);
+        assert_eq!(path(root.clone(), false).unwrap_err().code, "invalid_args");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("sub"), root.join("inner")).unwrap();
+            assert_eq!(path(root.join("inner/a.txt"), true).unwrap(), real.join("sub/a.txt"));
+            symlink(&root, base.join("alias")).unwrap();
+            let policy = json!({ "root": base.join("alias") });
+            let args = Args { args: &Value::Null, policy: &policy };
+            let ok = args.path(&base.join("alias/sub/a.txt").to_string_lossy(), true);
+            assert_eq!(ok.unwrap(), real.join("sub/a.txt"));
+        }
+
+        // Downloads go by the same rules.
+        let save = |to: Option<PathBuf>| {
+            let given = json!({ "path": to });
+            let args = Args { args: &given, policy: &policy };
+            save_as(&args, "f.txt", &base)
+        };
+        assert_eq!(save(None).unwrap(), real.join("f.txt"));
+        assert_eq!(save(Some(root.clone())).unwrap(), real.join("f.txt"));
+        assert_eq!(save(Some(root.join("sub"))).unwrap(), real.join("sub/f.txt"));
+        assert_eq!(save(Some(root.join("sub/new"))).unwrap(), real.join("sub/new"));
+        for elsewhere in [base.clone(), base.join("secret"), base.join("nothing")] {
+            assert_eq!(save(Some(elsewhere)).unwrap_err().code, "denied");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 
