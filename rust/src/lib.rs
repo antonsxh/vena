@@ -8,6 +8,7 @@ mod host;
 mod ops;
 mod packs;
 mod picture;
+mod platform;
 mod serve;
 mod session;
 mod timeline;
@@ -79,7 +80,7 @@ fn folders(config: &Value) -> Result<Vec<(String, PathBuf)>, OpError> {
         let folder = account["data_dir"].as_str().ok_or_else(|| OpError::invalid("no folder"))?;
         std::fs::create_dir_all(folder)?;
         // Through links too: two names for one account would get around the limits of one of them.
-        let folder = std::fs::canonicalize(folder)?;
+        let folder = dunce::canonicalize(folder)?;
         if let Some((other, _)) = out.iter().find(|(n, f)| *n == name || *f == folder) {
             return Err(OpError::invalid(format!("`{other}` and `{name}` are the same account")));
         }
@@ -367,6 +368,7 @@ mod tests {
     fn two_names_for_one_account_are_refused() {
         let base = std::env::temp_dir().join(format!("vena-ffi-accounts-{}", std::process::id()));
         std::fs::create_dir_all(base.join("a")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("a"), base.join("link")).unwrap();
         let open = |list: &[(&str, &str)]| {
             let list: Vec<Value> = list
@@ -376,7 +378,9 @@ mod tests {
             folders(&json!({ "accounts": list }))
         };
         assert_eq!(open(&[("a", "a"), ("b", "b")]).unwrap().len(), 2);
+        #[cfg(unix)]
         assert!(open(&[("a", "a"), ("b", "link")]).is_err());
+        assert!(open(&[("a", "a"), ("b", "b/../a")]).is_err());
         assert!(open(&[("a", "a"), ("a", "b")]).is_err());
         assert!(open(&[]).is_err());
         std::fs::remove_dir_all(&base).unwrap();

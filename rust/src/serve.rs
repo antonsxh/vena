@@ -625,13 +625,16 @@ mod tests {
 
     #[test]
     fn a_token_is_made_once_and_kept_private() {
-        use std::os::unix::fs::PermissionsExt;
         let folder = std::env::temp_dir().join(format!("vena-ffi-token-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let (made, path) = token(&folder, None).unwrap();
         let path = path.unwrap();
         assert_eq!(made.len(), 64);
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(token(&folder, None).unwrap().0, made);
         assert_eq!(token(&folder, Some(TOKEN)).unwrap(), (TOKEN.to_owned(), None));
         for weak in ["short", "with spaces in it 123"] {

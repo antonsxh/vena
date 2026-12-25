@@ -1,5 +1,8 @@
 .blood/
 /vena
+/vena.exe
+/dist/
+/result
 /rust/target/
 /native/
 *.o

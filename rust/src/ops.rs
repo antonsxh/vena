@@ -212,7 +212,8 @@ impl<'a> Args<'a> {
                 ));
             }
         }
-        Ok(real)
+        // Windows spells a canonical path `\\?\C:\...`, which many programs do not understand.
+        Ok(dunce::simplified(&real).to_path_buf())
     }
 }
 
@@ -1540,7 +1541,30 @@ fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean: String = last.chars().filter(|c| !c.is_control()).take(120).collect();
     let clean = clean.trim_start_matches('.').trim();
-    if clean.is_empty() { "file".into() } else { clean.into() }
+    if clean.is_empty() {
+        "file".into()
+    } else if cfg!(windows) {
+        windows_name(clean)
+    } else {
+        clean.into()
+    }
+}
+
+/// A name Windows takes for a plain file: `a:b` would be a hidden stream of `a`, and `con.txt` the
+/// console.
+fn windows_name(name: &str) -> String {
+    let name = name.replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let name = name.trim_end_matches(['.', ' ']);
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = |device| {
+        stem.strip_prefix(device).is_some_and(|n| {
+            matches!(n.chars().collect::<Vec<_>>()[..], ['0'..='9' | '¹' | '²' | '³'])
+        })
+    };
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || numbered("COM")
+        || numbered("LPT");
+    if device || name.is_empty() { format!("_{name}") } else { name.into() }
 }
 
 /// The name and the picture of a sticker, or nothing when the event is none.
@@ -1601,9 +1625,9 @@ async fn download(host: &Arc<Host>, s: &Session, args: &Args<'_>) -> OpResult {
 }
 
 fn write_new(path: &Path, data: &[u8], overwrite: bool) -> Result<(), OpError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).mode(0o600);
+    crate::platform::private(options.write(true));
     if overwrite {
         // Never through a link to somewhere else.
         if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1739,6 +1763,17 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_file_name_is_no_device_or_stream() {
+        assert_eq!(windows_name("notes.txt"), "notes.txt");
+        assert_eq!(windows_name("a.txt:evil.exe"), "a.txt_evil.exe");
+        assert_eq!(windows_name("con.txt"), "_con.txt");
+        assert_eq!(windows_name("Com1"), "_Com1");
+        assert_eq!(windows_name("NUL .log"), "_NUL .log");
+        assert_eq!(windows_name("complete.txt"), "complete.txt");
+        assert_eq!(windows_name("trailing. . "), "trailing");
+    }
+
+    #[test]
     fn a_sticker_has_a_name_and_a_picture() {
         let event = json!({ "type": "m.sticker", "content": {
             "body": "A cat", "url": "mxc://hs/1", "info": { "mimetype": "image/png" } } });
@@ -1779,12 +1814,14 @@ mod tests {
         let root = base.join("root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(base.join("secret"), "x").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("secret"), root.join("link")).unwrap();
         let policy = json!({ "root": root });
         let args = Args { args: &Value::Null, policy: &policy };
         let path = |p: PathBuf, existing| args.path(&p.to_string_lossy(), existing);
         assert!(path(root.join("new.txt"), false).is_ok());
         assert_eq!(path(root.join("../secret"), true).unwrap_err().code, "denied");
+        #[cfg(unix)]
         assert_eq!(path(root.join("link"), true).unwrap_err().code, "denied");
         assert_eq!(path(base.join("new.txt"), false).unwrap_err().code, "denied");
         std::fs::remove_dir_all(&base).unwrap();

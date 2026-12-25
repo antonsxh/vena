@@ -19,6 +19,8 @@ serde_json = "1"
 futures-util = "0.3"
 mime_guess = "2"
 base64 = "0.22"
+dunce = "1"
+getrandom = "0.4"
 # What `vena serve` needs is in the SDK's tree already, for its logins through a browser.
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
