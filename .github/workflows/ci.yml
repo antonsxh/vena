@@ -50,5 +50,28 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix build --print-build-logs
+      # The Matrix SDK and the compiler of Blood take most of the time and seldom change: they are
+      # kept in a binary cache of our own, under a key of everything that decides them.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: nix-cache
+        with:
+          path: ~/nix-cache
+          key: nix-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'package.blood', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/.cargo/**', 'rust/vendor/**') }}
+      - name: Build
+        # Named only when it is there: Nix's daemon makes the folders of a cache that is not, as
+        # root, and then nothing can be copied into it.
+        run: |
+          cache=()
+          if [ -e ~/nix-cache/nix-cache-info ]; then
+              cache=(--extra-substituters "file://$HOME/nix-cache?trusted=true")
+          fi
+          nix build --print-build-logs "${cache[@]}"
       - run: python3 tests/smoke.py result/bin/vena
+      - name: Fill the cache
+        if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.cache-hit != 'true'
+        run: nix copy --to "file://$HOME/nix-cache?compression=zstd" .#vena.dependencies .#blood
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/nix-cache
+          key: ${{ steps.nix-cache.outputs.cache-primary-key }}
