@@ -13,6 +13,12 @@ runs:
     - name: Install Rust
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
+    # aws-lc-sys has Cargo watch a file by the short (8.3) name of its folder, AWS-LC~2.0. That
+    # number can change when the cache is unpacked, and then the SDK is built again.
+    - name: Keep Windows from making short names
+      if: runner.os == 'Windows'
+      shell: bash
+      run: fsutil behavior set disable8dot3 1
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: rust
@@ -20,8 +26,9 @@ runs:
         cache-on-failure: true
         save-if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
         # Instead of the id of the job, which would give every job a cache of its own. A change
-        # to the vendored crates starts a new one; the next step relies on it.
-        shared-key: sdk-${{ hashFiles('rust/vendor/**') }}
+        # to the vendored crates starts a new one; the next step relies on it. "long" leaves behind
+        # the Windows caches that were built with short names.
+        shared-key: sdk-${{ runner.os == 'Windows' && 'long-' || '' }}${{ hashFiles('rust/vendor/**') }}
         # rust-cache drops crates inside the workspace from the target folder; theirs go here.
         cache-directories: ~/.cache/vena-vendored
     - name: Bring back the vendored crates
