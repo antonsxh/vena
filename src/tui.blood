@@ -1546,7 +1546,7 @@ pub fn Chat.flush(mut c: Chat, caps: terminal.Caps) needs { Bridge, std.sys.Stdi
         try { std.sys.Stdio.write_out(direct)? } catch { std.sys.IoError { .. } => c.images = false }
     }
     let requests = std.mem.take(mut c.outbox)
-    for r in requests { submit(r.tag, r.op, r.args, Policy { account: c.account.clone() }) }
+    for r in requests { let _ = submit(r.tag, r.op, r.args, Policy { account: c.account.clone() }) }
 }
 
 /// Hands everything the bridge has to say to the interface, and wakes it.

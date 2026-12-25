@@ -39,8 +39,8 @@ pub fn http_status(code: str) -> u64 {
     if code == "ambiguous" { return 409 }
     if code == "rate_limited" { return 429 }
     if code == "network" || code == "server" { return 502 }
-    // Somebody has to log in on this computer; the client can only try again later.
-    if code == "busy" || code == "not_logged_in" { return 503 }
+    // Somebody has to log in, or end an old process, on this computer; the client can only try again later.
+    if one_of(code, ["busy", "not_logged_in", "incompatible_host"]) { return 503 }
     if code == "timeout" { return 504 }
     500
 }
@@ -154,7 +154,10 @@ priv fn act(offers: Vec<Offer>, a: Asked) needs { Bridge } {
         .Wrong { allow } => respond(told(a.id, 405, outcome(Reply.failure("invalid_args", "this path takes $allow")), allow)),
         .Run { op, args, policy, rpc } => {
             let call = if rpc.is_empty() { "" } else { ",\"rpc\":$rpc" }
-            submit("{\"http\":${a.id}$call}", op, args, policy)
+            let tag = "{\"http\":${a.id}$call}"
+            if submit(tag, op, args, policy) is .Some(refused) {
+                respond(finished(cursor(tag), refused, if offers.len() > 1 { policy.account } else { "" }))
+            }
         },
         .Follow { of, args } => {
             let all = ["{\"args\":$args,${caller(p)}}" for p in of]

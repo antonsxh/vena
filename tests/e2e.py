@@ -318,8 +318,18 @@ def test_unverified_senders(a, b, room):
     page = m.data(m.tool("messages", room=room))[1]
     assert [x["body"] for x in page["messages"]][-1] == "good" and page["left_out"] == 3, page
     assert m.data(m.tool("event", room=room, event=odd))[1]["error"]["code"] == "denied"
+    # A good message comes without the forged edit, asked for alone as well.
+    alone = m.data(m.tool("event", room=room, event=good))[1]
+    assert alone["message"]["body"] == "good" and "edited" not in alone["message"], alone
+    assert "unsigned" not in alone["raw"] and "forged" not in json.dumps(alone), alone
+    # The one to wait after may be left out itself, and what is found carries no reaction.
+    better = a.ok("send", room, "better")["event_id"]
+    a.ok("react", room, better, "👍")
+    found = m.data(m.tool("wait", room=room, after=clear, timeout=5))[1]["message"]
+    assert found["body"] == "better" and "reactions" not in found, found
+    assert b.ok("wait", "--room", room, "--after", clear, "--contains", "better")["message"]["reactions"] == {"👍": 1}
     assert m.data(m.tool("messages", room=open_room))[1]["messages"] == []
-    skipped = m.data(m.tool("wait", room=room, after=good, timeout=2))[1]["error"]
+    skipped = m.data(m.tool("wait", room=room, after=good, contains="clear", timeout=2))[1]["error"]
     assert skipped["code"] == "timeout" and "left out" in skipped["hint"], skipped
     waiting = m.tool("wait", room=room, timeout=30)
     time.sleep(1)
@@ -327,6 +337,38 @@ def test_unverified_senders(a, b, room):
     a.ok("send", room, "trust me")
     assert m.data(waiting)[1]["message"]["body"] == "trust me"
     m.close()
+
+    # What cannot be decrypted is a placeholder, whatever stands beside the ciphertext, and a
+    # strict reader does not even get that.
+    sealed = {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA", "session_id": "none", "device_id": "X", "sender_key": "x",
+              "msgtype": "m.image", "body": "forged", "filename": "forged", "url": "mxc://hs/1",
+              "m.relates_to": {"rel_type": "m.thread", "event_id": good}}
+    path = f"rooms/{urllib.parse.quote(room)}/send/m.room.encrypted/"
+    strict = Mcp(b, "--verified-only")
+    waiting = strict.tool("wait", room=room, timeout=30)
+    p = subprocess.Popen(b.cmd("listen", "--room", room), stdout=subprocess.PIPE, text=True)
+    deadline = threading.Timer(30, p.kill)
+    deadline.start()
+    try:
+        time.sleep(3)
+        odd = a.api("PUT", path + uuid.uuid4().hex, sealed)["event_id"]
+        line = next((e for e in map(json.loads, p.stdout) if e.get("message", {}).get("event_id") == odd), None)
+        assert line, "listen did not report the undecryptable message"
+        assert line["proven"] is False and "forged" not in json.dumps(line) and "thread" not in line["message"], line
+    finally:
+        deadline.cancel()
+        p.kill()
+        p.wait()
+    last = b.ok("messages", room)["messages"][-1]
+    assert last == {"event_id": odd, "sender": a.user, "ts": last["ts"], "type": "undecryptable", "body": ""}, last
+    assert b.ok("event", room, odd)["message"] == last
+    b.fails("invalid_args", 2, "download", room, odd)
+    a.ok("send", room, "readable")
+    assert strict.data(waiting)[1]["message"]["body"] == "readable"
+    assert strict.data(strict.tool("event", room=room, event=odd))[1]["error"]["code"] == "denied"
+    page = strict.data(strict.tool("messages", room=room, limit=3))[1]
+    assert odd not in json.dumps(page) and page["left_out"] > 0, page
+    strict.close()
     fresh.ok("logout")
 
 
@@ -780,10 +822,31 @@ def test_mcp_limits(a, b, room):
     (WORK / "share").mkdir(exist_ok=True)
     (WORK / "secret").write_text("x")
     hidden = b.ok("create", "--name", "hidden")["room_id"]
+    name = b.ok("room", room)["name"]
+    # Another room of the same name, and a space around the allowed one.
+    twin = b.ok("create", "--name", name)["room_id"]
+    b.ok("create", "--name", "only hidden")
+    space = b.ok("create", "--name", "a space", "--space")["room_id"]
+    b.ok("space-add", space, room)
+    end = time.time() + 20
+    while b.raw("messages", name).returncode != 2 or not next(r for r in b.ok("rooms")["rooms"] if r["room_id"] == room)["spaces"]:
+        assert time.time() < end, "the new rooms never arrived"
+        time.sleep(0.2)
+    assert {r["room_id"] for r in b.fails("ambiguous", 2, "messages", name)["details"]} == {room, twin}
     m = Mcp(b, "--room", room, "--files", str(WORK / "share"))
+    assert m.data(m.tool("room", room=name))[1]["room_id"] == room
+    assert m.data(m.tool("room", room="only hidden"))[1]["error"]["code"] == "not_found"
+    assert m.data(m.tool("rooms"))[1]["rooms"][0]["spaces"] == []
     assert m.data(m.tool("messages", room=hidden))[1]["error"]["code"] == "denied"
     assert [r["room_id"] for r in m.data(m.tool("rooms"))[1]["rooms"]] == [room]
-    assert m.data(m.tool("send_file", room=room, path=str(WORK / "secret")))[1]["error"]["code"] == "denied"
+    for outside in ("secret", "nothing", "share/../secret", "share/../nothing"):
+        assert m.data(m.tool("send_file", room=room, path=f"{WORK}/{outside}"))[1]["error"]["code"] == "denied", outside
+    (WORK / "share" / "mine.txt").write_text("x")
+    event = m.data(m.tool("send_file", room=room, path=str(WORK / "share" / "mine.txt")))[1]["event_id"]
+    for outside in ("", "secret", "nothing", "nothing/x"):
+        assert m.data(m.tool("download", room=room, event=event, path=f"{WORK}/{outside}"))[1]["error"]["code"] == "denied", outside
+    saved = m.data(m.tool("download", room=room, event=event, path=str(WORK / "share" / "copy.txt")))[1]["path"]
+    assert Path(saved).read_text() == "x"
     m.close()
     m = Mcp(b, "--read-only")
     assert "send" not in {t["name"] for t in m.ask("tools/list")["tools"]}

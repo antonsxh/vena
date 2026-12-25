@@ -811,7 +811,10 @@ async fn publish(
             .cloned()
             .collect();
         let marked = if wanted.is_empty() { Vec::new() } else { trust::mark(&room, &wanted).await };
-        for (event, raw) in wanted.iter().zip(marked) {
+        for (event, mut raw) in wanted.iter().zip(marked) {
+            // An edit nobody vouches for is an event of its own, with its own doubt. It must not
+            // hide in the message it replaces, which may well be proven.
+            trust::drop_doubtful_edit(&mut raw);
             if let Some(item) = timeline::classify(&raw, me) {
                 let mut live = timeline::live(item, room_id.as_str(), &name);
                 live["proven"] = json!(!trust::is_doubtful(&raw));

@@ -53,6 +53,7 @@ pub fn error_words(code: str) -> Words {
     if code == "busy" { return w("Busy, try again", "Beschäftigt, versuche es noch einmal") }
     if code == "server" { return w("The server failed", "Fehler beim Server") }
     if code == "timeout" { return w("That took too long", "Das hat zu lange gedauert") }
+    if code == "incompatible_host" { return w("Another version of vena is running for this account. Quit it and try again", "Für dieses Konto läuft vena in einer anderen Version. Beende es und versuche es noch einmal") }
     if code == "uncertain" { return w("Unclear whether it worked", "Unklar, ob es geklappt hat") }
     if code == "io" { return w("The file cannot be read or written", "Die Datei kann nicht gelesen oder geschrieben werden") }
     w("Something went wrong", "Etwas ist schiefgegangen")

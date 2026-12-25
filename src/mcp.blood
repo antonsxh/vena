@@ -234,7 +234,7 @@ priv fn write_outcomes(done: std.sync.Atomic<bool>, out: std.sync.Mutex<u8>, sev
 }
 
 priv fn write_line(out: std.sync.Mutex<u8>, line: str) needs { std.sys.Stdio } {
-    let _ = out.with { _ => say(line) }
+    let _ = out.with { _ => say_json(line) }
 }
 
 pub fn serve_mcp(accounts: Vec<Account>, sections: Vec<Section>) -> u8 needs { Bridge, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage } {
@@ -263,7 +263,11 @@ pub fn serve_mcp(accounts: Vec<Account>, sections: Vec<Section>) -> u8 needs { B
                 match handle(offers, text) {
                     .Nothing => {},
                     .Answer(answer) => write_line(out, answer),
-                    .Run { id, op, args, policy } => submit(id, op, args, policy),
+                    .Run { id, op, args, policy } => {
+                        if submit(id, op, args, policy) is .Some(refused) {
+                            write_line(out, result_line(id, tool_result(refused, if several { policy.account } else { "" })))
+                        }
+                    },
                 }
             } else { open = false }
         }

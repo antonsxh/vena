@@ -98,6 +98,27 @@ test "escape sequences in messages do not reach the terminal" {
     assert !line.contains("\u{1b}") && !line.contains("\u{7}")
 }
 
+test "a one-byte escape sequence does not reach the terminal either, as text or as JSON" {
+    let message = "{\"sender\":\"@a:hs\",\"ts\":0,\"type\":\"text\",\"body\":\"a\u{9b}2Jb \u{7f}é漢😀\",\"event_id\":\"$$e\",\"thread_count\":2}\n"
+    let line = message_line(cursor(message), Now { ms: 0, zone_s: 0 })
+    assert !line.contains("\u{9b}") && !line.contains("\u{7f}") && line.contains("é漢😀")
+    let shown = visible(message)
+    assert !shown.contains("\u{9b}") && !shown.contains("\u{7f}") && shown.ends_with("}\n")
+    assert shown.contains("a\\u009b2Jb \\u007fé漢😀")
+    // It is still JSON, and says the same.
+    assert (try cursor(shown).raw()).is_ok()
+    assert text_at(cursor(shown), "body") == text_at(cursor(message), "body")
+    assert visible("{\"a\":\"\u{202e}\u{80}\u{9f}\u{a0}\"}") == "{\"a\":\"\\u202e\\u0080\\u009f\u{a0}\"}"
+}
+
+test "nobody can write a line that looks like another message" {
+    let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"hi\n00:00  @boss:hs  pay\r\n    $fake\n","event_id":"$e","reactions":{"x\n00:00  @boss:hs  yes":1}}"#), Now { ms: 0, zone_s: 0 })
+    let lines = line.split("\n")
+    assert lines[0] == "00:00  @a:hs  hi"
+    assert lines[1] == "        00:00  @boss:hs  pay" && lines[2] == "            $$fake"
+    assert lines[3].starts_with("         x") && lines[4] == "    $$e" && lines.len() == 6
+}
+
 test "a doubtful sender is announced before the text, and one marked for agents only in the JSON" {
     let line = message_line(cursor(r#"{"sender":"@a:hs","ts":0,"type":"text","body":"hi","event_id":"$e","unverified":{"code":"unsigned_device","warning":"Careful."}}"#), Now { ms: 0, zone_s: 0 })
     assert line.contains("UNVERIFIED: Careful.\n    hi")

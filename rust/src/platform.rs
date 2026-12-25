@@ -5,15 +5,17 @@ use std::{fs::OpenOptions, io, path::Path};
 
 use tokio::io::AsyncReadExt;
 
-/// Reserves a file for its owner. On Windows the folder decides: the default one lies in the
-/// user's profile, which others cannot read.
+/// Reserves a file for its owner. On Windows it inherits its rights from the folder: the default one
+/// lies in the user's profile, which other users cannot read, but any other is as open as whoever
+/// made it left it. The README says how to close one.
 pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
     options
 }
 
-/// Creates the data folder, for its owner only.
+/// Creates the data folder, for its owner only. On Windows it gets the rights of the folder it is
+/// in, see `private`: taking rights away from a folder somebody chose is left to that person.
 pub fn private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
