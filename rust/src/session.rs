@@ -37,8 +37,8 @@ use matrix_sdk::{
         serde::Raw,
     },
     sliding_sync::{
-        SlidingSync, SlidingSyncList, SlidingSyncListLoadingState, SlidingSyncMode, Version,
-        VersionBuilder,
+        PollTimeout, SlidingSync, SlidingSyncList, SlidingSyncListLoadingState, SlidingSyncMode,
+        Version, VersionBuilder,
     },
     store::RoomLoadSettings,
     sync::RoomUpdates,
@@ -799,7 +799,12 @@ impl Source {
                 client.rooms().len(),
             )))
             .timeline_limit(20)
-            .required_state(state.chain(packs).collect());
+            .required_state(state.chain(packs).collect())
+            // A new process has not loaded the list yet, and the SDK leaves `timeout` out then. The
+            // spec reads that as "answer now", but continuwuity waits 30 s. Zero means the same.
+            .requires_timeout(|list| {
+                if list.is_fully_loaded() { PollTimeout::Default } else { PollTimeout::Some(0) }
+            });
         let updates = client.subscribe_to_all_room_updates();
         let sync = client
             .sliding_sync("vena")

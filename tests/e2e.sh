@@ -53,7 +53,7 @@ groups=(
     "unverified_senders"
     "read_again"
     "identity_change"
-    "accounts sso"
+    "accounts sso sync_timeout"
     "packs"
     "serve serve_limits"
     "serve_many"
