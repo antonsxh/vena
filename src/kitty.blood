@@ -1,21 +1,8 @@
 /// Pictures in full resolution with Kitty's graphics protocol. The picture is sent once and then
 /// shown by placeholder characters, which are ordinary text to the interface: they scroll, clip and
-/// disappear like everything else. Kitty and Ghostty know them.
+/// disappear like everything else. Kitty and Ghostty know them. Konsole knows the protocol without
+/// them, which `placed.blood` is for.
 namespace vena
-
-/// Which way of drawing pictures a terminal has beyond colored blocks.
-@derive(Copy, Eq)
-pub enum Graphics { Blocks, Kitty, Sixel }
-
-pub fn graphics_of(caps: terminal.Caps) -> Graphics {
-    // Inside tmux and the like, what is outside is not ours to talk to.
-    if caps.mux != .None { return .Blocks }
-    match caps.kind {
-        .Kitty | .Ghostty => .Kitty,
-        .Foot | .WezTerm | .WindowsTerminal | .Konsole | .ITerm2 => .Sixel,
-        _ => .Blocks,
-    }
-}
 
 const PLACEHOLDER: u32 = 0x10EEEE
 /// Kitty's combining characters for the numbers from 0 (gen/rowcolumn-diacritics.txt).
@@ -51,12 +38,17 @@ pub const MAX_CELLS: u64 = 297
 
 /// Sends a PNG, given in base64, to be shown as `id` in `cols` by `rows` cells.
 pub fn kitty_send(id: u32, cols: u64, rows: u64, png: str) -> str {
+    in_pieces("a=T,U=1,q=2,f=100,i=$id,c=$cols,r=$rows", png)
+}
+
+/// The protocol takes no more than 4096 bytes at once. `keys` go with the first piece.
+pub fn in_pieces(keys: str, png: str) -> str {
     let out = ""
     let at: u64 = 0
     while at < png.len() {
         let end = std.num.min(at + 4096, png.len())
         let more: u64 = if end < png.len() { 1 } else { 0 }
-        let head = if at == 0 { "a=T,U=1,q=2,f=100,i=$id,c=$cols,r=$rows,m=$more" } else { "q=2,m=$more" }
+        let head = if at == 0 { "$keys,m=$more" } else { "q=2,m=$more" }
         out.push("\u{1b}_G$head;")
         out.push(png[at..end])
         out.push("\u{1b}\\")

@@ -1,0 +1,31 @@
+/// Pictures for Konsole, which speaks Kitty's graphics protocol without its placeholders. Each
+/// picture is sent once and then placed where the cursor stands. Nothing ties it to the text there:
+/// Konsole moves it when it scrolls and drops it when it clears, and the interface learns of neither.
+/// So after every frame each picture on screen is placed anew, which costs a few bytes, and the
+/// others are taken away.
+namespace vena
+
+/// A picture, or the part of it that shows: `rows` lines from line `skip` on, `cols` wide, with its
+/// top left corner at column `x` and row `y`. `cell` is the cell size it was made for.
+@derive(Copy)
+pub struct Place { pub id: u32, pub x: u64, pub y: u64, pub cols: u64, pub rows: u64, pub skip: u64, pub cell: Size }
+
+/// Sends a PNG, given in base64, to be placed as `id`.
+pub fn konsole_send(id: u32, png: str) -> str { in_pieces("a=t,q=2,f=100,i=$id", png) }
+
+/// Puts the picture there, or moves it, and leaves the cursor where it was.
+fn konsole_place(p: Place) -> str {
+    let (top, width, height) = (p.skip * p.cell.h, p.cols * p.cell.w, p.rows * p.cell.h)
+    "\u{1b}7\u{1b}[${p.y + 1};${p.x + 1}H\u{1b}_Ga=p,i=${p.id},p=1,x=0,y=$top,w=$width,h=$height,c=${p.cols},r=${p.rows},C=1,q=2\u{1b}\\\u{1b}8"
+}
+
+/// What makes the terminal show `wanted` and nothing else of what it `shows`.
+pub fn konsole_frame(shows: Vec<u32>, wanted: Vec<Place>) -> str {
+    let out = ""
+    let keep = [p.id for p in wanted]
+    for id in shows {
+        if !keep.contains(id) { out.push("\u{1b}_Ga=d,d=i,i=$id,p=1,q=2\u{1b}\\") }
+    }
+    for p in wanted { out.push(konsole_place(p)) }
+    out
+}

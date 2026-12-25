@@ -324,6 +324,132 @@ test "pictures in full resolution are for terminals that said who they are" {
     assert graphics_of(caps) == .Blocks
 }
 
+test "Konsole, foot and Windows Terminal are known by what they set" {
+    let caps = terminal.caps_from_term_env(terminal.Env { term_name: "xterm-256color" })
+    assert graphics_of(caps, Signs { term: "xterm-256color", konsole: "220400" }) == .Konsole
+    assert graphics_of(caps, Signs { term: "konsole-256color", konsole: "250402" }) == .Konsole
+    // Older ones draw no pictures, and without the variable it is anyone.
+    assert graphics_of(caps, Signs { term: "xterm-256color", konsole: "211203" }) == .Blocks
+    assert graphics_of(caps, Signs { term: "xterm-256color" }) == .Blocks
+    assert graphics_of(caps, Signs { term: "foot" }) == .Sixel
+    assert graphics_of(caps, Signs { term: "xterm-256color", windows_terminal: true }) == .Sixel
+    // Started from Konsole, another terminal inherits its variable and says otherwise.
+    for term in ["xterm-kitty", "xterm-ghostty", "alacritty", "rxvt-unicode-256color", "tmux-256color", "screen"] {
+        assert graphics_of(caps, Signs { term: term.clone(), konsole: "250402" }) == .Blocks
+    }
+    assert graphics_of(caps, Signs { term: "xterm-256color", konsole: "250402", program: "Hyper" }) == .Blocks
+    assert graphics_of(caps, Signs { term: "xterm-256color", konsole: "250402", other: true }) == .Blocks
+    assert graphics_of(caps, Signs { term: "foot", konsole: "250402" }) == .Sixel
+    caps.mux = .Zellij
+    assert graphics_of(caps, Signs { term: "xterm-256color", konsole: "250402" }) == .Blocks
+}
+
+test "the answer to who the terminal is comes through SSH and beats the variables" {
+    assert graphics_heard(.Blocks, .Konsole, 25, 4) == .Konsole
+    assert graphics_heard(.Blocks, .Konsole, 21, 12) == .Blocks
+    assert graphics_heard(.Blocks, .Foot, 1, 16) == .Sixel
+    assert graphics_heard(.Konsole, .XTerm, 388, 0) == .Blocks
+    assert graphics_heard(.Konsole, .Tmux, 3, 4) == .Blocks
+    // Kitty and Ghostty stay as they were found.
+    assert graphics_heard(.Blocks, .Kitty, 0, 41) == .Blocks
+    assert graphics_heard(.Kitty, .Ghostty, 1, 2) == .Kitty
+    let c = talk()
+    let d = Desk.new(["work", "home"], Now { ms: 0, zone_s: 0 })
+    let answer = terminal.Event.TermVersion { kind: .Konsole, major: 25, minor: 4, patch: 2 }
+    let _ = d.on_key(answer, b"")
+    assert d.chats[0].graphics == .Konsole && d.chats[1].graphics == .Konsole
+    c.muxed = true
+    c.heard(.Konsole, 25, 4)
+    assert c.graphics == .Blocks
+}
+
+/// The `talk` conversation in Konsole, with its picture of 10 by 3 cells loaded.
+priv fn konsole() -> Desk {
+    let d = Desk.new(["default"], Now { ms: 0, zone_s: 0 })
+    d.chats[0].graphics = .Konsole
+    reply(mut d.chats[0], "rooms", "", ROOMS)
+    d.chats[0].open_room(0)
+    reply(mut d.chats[0], "shown", "!a", r#"{"messages":[
+        {"event_id":"$1","sender":"@a:hs","ts":0,"type":"text","body":"one"},
+        {"event_id":"$2","sender":"@a:hs","ts":0,"type":"text","body":"two","thread":"$1"},
+        {"event_id":"$3","sender":"@me:hs","ts":0,"type":"image","body":"p.png","own":true,"media":{"filename":"p.png"}}]}"#)
+    let _ = asked(mut d.chats[0])
+    let _ = screen(mut d.chats[0], 90, 20)
+    let _ = asked(mut d.chats[0])
+    reply(mut d.chats[0], "preview", "$$3", r#"{"format":"png","width":80,"height":48,"cell_width":8,"cell_height":16,"pixels":"QUJD"}"#)
+    d
+}
+
+/// What the terminal is told once a frame of `rows` lines is on screen.
+priv fn frame(mut d: Desk, rows: u16) -> str {
+    d.chats[d.at].direct = ""
+    let _ = screen(mut d.chats[d.at], 90, rows)
+    d.on_painted()
+    std.mem.take(mut d.chats[d.at].direct)
+}
+
+const REMOVE: str = "\u{1b}_Ga=d,d=i,i=1,p=1,q=2\u{1b}\\"
+
+test "Konsole gets a picture once and has it placed after every frame" {
+    let d = konsole()
+    assert d.chats[0].direct == "\u{1b}_Ga=t,q=2,f=100,i=1,m=0;QUJD\u{1b}\\"
+    // The sixth line of the pane, past the list of rooms and the indent.
+    let placed = "\u{1b}7\u{1b}[8;34H\u{1b}_Ga=p,i=1,p=1,x=0,y=0,w=80,h=48,c=10,r=3,C=1,q=2\u{1b}\\\u{1b}8"
+    assert frame(mut d, 20) == placed
+    assert d.wants_painted()
+    let _ = d.chats[0].input.insert("typing")
+    assert frame(mut d, 20) == placed
+    assert d.chats[0].outbox.is_empty()
+    // The cells under it stay empty.
+    assert !screen(mut d.chats[0], 90, 20).contains("▀")
+}
+
+test "a picture that is cut off is placed with the part that shows" {
+    let d = konsole()
+    // Its first line is above the pane.
+    assert frame(mut d, 7).contains("[2;34H\u{1b}_Ga=p,i=1,p=1,x=0,y=16,w=80,h=32,c=10,r=2,")
+    // Its last line is below it.
+    d.chats[0].scroll = 1
+    assert frame(mut d, 8).contains("[3;34H\u{1b}_Ga=p,i=1,p=1,x=0,y=0,w=80,h=32,c=10,r=2,")
+}
+
+test "Konsole's pictures go when their messages do" {
+    let d = konsole()
+    let _ = frame(mut d, 20)
+    let _ = d.chats[0].input.insert("/help")
+    d.chats[0].submit_input()
+    assert frame(mut d, 20) == REMOVE
+    assert frame(mut d, 20).is_empty() && !d.wants_painted()
+    key(mut d.chats[0], terminal.KEY_ESCAPE)
+    assert frame(mut d, 20).contains("a=p,i=1,")
+    d.chats[0].open_room(1)
+    assert frame(mut d, 20) == REMOVE
+}
+
+test "the large picture is placed over the pane, and leaving takes all away" {
+    let d = konsole()
+    let _ = frame(mut d, 20)
+    d.chats[0].pick = "$$3"
+    key(mut d.chats[0], 'v')
+    assert text_at(sent(mut d.chats[0]), "format") == "png" && number_at(sent(mut d.chats[0]), "cell_width") == 8
+    reply(mut d.chats[0], "preview", large("$$3"), r#"{"format":"png","width":160,"height":64,"cell_width":8,"cell_height":16,"pixels":"QUJD"}"#)
+    let large_one = frame(mut d, 20)
+    assert large_one.starts_with(REMOVE) && large_one.contains("[2;32H\u{1b}_Ga=p,i=2,p=1,x=0,y=0,w=160,h=64,c=20,r=4,")
+    let _ = d.on_key(terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+    assert d.chats[0].direct.ends_with("\u{1b}_Ga=d,d=i,i=2,p=1,q=2\u{1b}\\") && d.on_screen.is_empty()
+}
+
+test "a new font size makes Konsole's pictures anew, under the same number" {
+    let d = konsole()
+    let _ = d.on_key(terminal.Event.Resize { cols: 90, rows: 20, width: 900, height: 400, inband: false }, b"")
+    let _ = screen(mut d.chats[0], 90, 20)
+    assert number_at(sent(mut d.chats[0]), "cell_width") == 10 && number_at(sent(mut d.chats[0]), "width") == 480
+    d.chats[0].direct = ""
+    reply(mut d.chats[0], "preview", "$$3", r#"{"format":"png","width":100,"height":60,"cell_width":10,"cell_height":20,"pixels":"QUJD"}"#)
+    assert d.chats[0].direct.contains("a=t,q=2,f=100,i=1,")
+    assert frame(mut d, 20).contains("x=0,y=0,w=100,h=60,c=10,r=3,")
+}
+
 test "a verification is answered with Ctrl-Y and Ctrl-N, never by typing" {
     let c = opened()
     let step = fn_step("requested")
