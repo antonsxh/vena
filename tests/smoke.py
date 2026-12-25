@@ -19,22 +19,35 @@ def run(*args, code=0, env=None, stdin=""):
 
 def windows_permissions(home, *, prepare):
     """Run the README example in a fresh test directory, then check the token Vena creates."""
-    setup = r"""
-        $folder = New-Item -ItemType Directory -Path $env:VENA_TEST_DIR -ErrorAction Stop
-        icacls $folder.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
-        if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
+    script = r"""$ErrorActionPreference = 'Stop'
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $paths = @($env:VENA_TEST_DIR)
     """
-    check = r"""
-        foreach ($path in @($env:VENA_TEST_DIR, (Join-Path $env:VENA_TEST_DIR 'serve.token'))) {
+    if prepare:
+        script += r"""
+        $folder = New-Item -ItemType Directory -Path $env:VENA_TEST_DIR -ErrorAction Stop
+        $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $folder.FullName -AclObject $acl -ErrorAction Stop
+        """
+    else:
+        script += r"""
+        $paths += Join-Path $env:VENA_TEST_DIR 'serve.token'
+        """
+    script += r"""
+        foreach ($path in $paths) {
             $acl = Get-Acl -LiteralPath $path
-            $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-            if ($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid -or
-                $rules[0].AccessControlType -ne 'Allow') { throw "Unexpected permissions on $path" }
+            $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+            $isFolder = $path -eq $env:VENA_TEST_DIR
+            if ($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or
+                $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl' -or
+                $acl.AreAccessRulesProtected -ne $isFolder -or $rules[0].IsInherited -eq $isFolder) {
+                throw "Unexpected permissions on $path for $($sid.Value) -- $($acl.Sddl)"
+            }
         }
     """
-    script = """$ErrorActionPreference = 'Stop'
-        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    """ + (setup if prepare else check)
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                    env={**os.environ, "VENA_TEST_DIR": str(home)}, check=True, timeout=30)
 

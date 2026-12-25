@@ -213,13 +213,19 @@ Vena showed incoming messages sooner than iamb, while iamb started up faster. Th
 
 The account lives in `~/.local/share/vena`, on Windows in `%LOCALAPPDATA%\vena` (or `--home`, or `VENA_HOME`), and further accounts in `accounts/NAME` inside it. On Linux and macOS Vena makes the folder readable only by you. The databases are encrypted, but their key and the access token are in `session.json` next to them. Anyone who can read these files can read your messages.
 
-**On Windows** Vena leaves permissions to Windows. New files inherit access rights from their folder. If you use `--home`, `VENA_HOME`, `XDG_DATA_HOME` or `--account NAME=FOLDER`, choose a private location. To prepare a **new, empty** folder on an NTFS drive, run the following in PowerShell. Check the [icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls) output before logging in. Only your account should have access.
+**On Windows** Vena leaves permissions to Windows. New files inherit access rights from their folder. If you use `--home`, `VENA_HOME`, `XDG_DATA_HOME` or `--account NAME=FOLDER`, choose a private location. To prepare a **new, empty** folder on an NTFS drive, run the following in PowerShell. Before logging in, check that the output shows only your account with full control.
 
 ```powershell
-$folder = New-Item -ItemType Directory -Path D:\vena -ErrorAction Stop
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-icacls $folder.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
-icacls $folder.FullName
+& {
+    $folder = New-Item -ItemType Directory -Path D:\vena -ErrorAction Stop
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $folder.FullName -AclObject $acl -ErrorAction Stop
+    (Get-Acl -LiteralPath $folder.FullName).Access
+}
 ```
 
 For an existing account, check the permissions on the files themselves, especially `session.json` and `serve.token`. They may have their own access rules.
