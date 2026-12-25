@@ -1,0 +1,37 @@
+# What the jobs that compile the Matrix library share, so that they use the same cache of it.
+name: Rust with the SDK cache
+description: Installs Rust and brings back what an earlier run built.
+
+inputs:
+  save:
+    description: "'true' for the one job of a platform that saves the cache, on main only."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: rust
+        # The SDK is worth keeping even when a test of ours fails.
+        cache-on-failure: true
+        save-if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
+        # Instead of the id of the job, which would give every job a cache of its own. A change
+        # to the vendored crates starts a new one; the next step relies on it.
+        shared-key: sdk-${{ hashFiles('rust/vendor/**') }}
+        # rust-cache drops crates inside the workspace from the target folder; theirs go here.
+        cache-directories: ~/.cache/vena-vendored
+    - name: Bring back the vendored crates
+      # Cargo goes by the time of their files, which the checkout has just set to now. An old
+      # date is safe only because their hash is in the cache key: what is restored was built
+      # from these very files.
+      shell: bash
+      run: |
+        find rust/vendor -type f -exec touch -t 202001010000 {} +
+        if [ -d ~/.cache/vena-vendored ]; then
+            mkdir -p rust/target/release/build
+            cp -Rp ~/.cache/vena-vendored/. rust/target/release/build/
+        fi
