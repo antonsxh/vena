@@ -1,0 +1,72 @@
+/// Which terminal this is, as far as pictures go. The terminal library only knows the name in
+/// `TERM_PROGRAM` or the answer to XTVERSION, and Konsole, foot and Windows Terminal set neither
+/// variable, so what they do set is read here.
+namespace vena
+
+/// Which way of drawing pictures a terminal has beyond colored blocks. `Konsole` speaks Kitty's
+/// protocol without placeholders, so pictures are placed at a position (`placed.blood`).
+@derive(Copy, Eq)
+pub enum Graphics { Blocks, Kitty, Sixel, Konsole }
+
+/// What the environment says about the terminal beyond what the library reads from it.
+pub struct Signs {
+    pub term: str = ""
+    pub program: str = ""
+    pub konsole: str = ""
+    pub windows_terminal: bool = false
+    /// A variable that only some other terminal sets.
+    pub other: bool = false
+}
+
+pub fn signs_from_env() -> Signs needs { std.sys.Env } {
+    Signs {
+        term: std.sys.Env.var("TERM") ?? ""
+        program: std.sys.Env.var("TERM_PROGRAM") ?? ""
+        konsole: std.sys.Env.var("KONSOLE_VERSION") ?? ""
+        windows_terminal: std.sys.Env.var("WT_SESSION") is .Some(_)
+        other: std.sys.Env.var("VTE_VERSION") is .Some(_) || std.sys.Env.var("XTERM_VERSION") is .Some(_)
+            || std.sys.Env.var("KITTY_WINDOW_ID") is .Some(_) || std.sys.Env.var("ALACRITTY_WINDOW_ID") is .Some(_)
+            || std.sys.Env.var("TERMINAL_EMULATOR") is .Some(_)
+    }
+}
+
+pub fn graphics_of(caps: terminal.Caps, signs: Signs = Signs {}) -> Graphics {
+    // Inside tmux and the like, what is outside is not ours to talk to.
+    if caps.mux != .None { return .Blocks }
+    match caps.kind {
+        .Kitty | .Ghostty => .Kitty,
+        .Foot | .WezTerm | .WindowsTerminal | .ITerm2 => .Sixel,
+        .Konsole => .Konsole,
+        .Unknown => graphics_by(signs),
+        _ => .Blocks,
+    }
+}
+
+/// Konsole, foot and Windows Terminal by their own variables. Those are inherited by whatever is
+/// started from them, so a terminal that names itself otherwise is believed over them.
+priv fn graphics_by(s: Signs) -> Graphics {
+    if !s.program.is_empty() { return .Blocks }
+    if s.term.starts_with("foot") { return .Sixel }
+    if s.other { return .Blocks }
+    let plain = one_of(s.term, ["xterm", "xterm-256color", "xterm-direct"])
+    if s.windows_terminal { return if plain || s.term.is_empty() { .Sixel } else { .Blocks } }
+    // The version is a number like 220400, and 22.04 is the first that draws pictures.
+    let version = try { std.num.parse_u64(s.konsole)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if (plain || s.term.starts_with("konsole")) && version >= 220400 { .Konsole } else { .Blocks }
+}
+
+/// What to draw with once the terminal has said who it is (XTVERSION). The answer comes through
+/// SSH, which the variables do not, and it settles whether they were only inherited.
+pub fn graphics_heard(now: Graphics, kind: terminal.Kind, major: u16, minor: u16) -> Graphics {
+    match kind {
+        .Tmux | .Screen | .Zellij => .Blocks,
+        .Konsole => if major > 22 || (major == 22 && minor >= 4) { .Konsole } else { .Blocks },
+        .Foot | .WezTerm | .WindowsTerminal | .ITerm2 => .Sixel,
+        // Kitty and Ghostty are drawn as the environment had it.
+        .Kitty | .Ghostty | .Libghostty => if now == .Konsole { .Kitty } else { now },
+        _ => if now == .Konsole { .Blocks } else { now },
+    }
+}

@@ -1099,8 +1099,10 @@ async fn preview(s: &Session, args: &Args<'_>) -> OpResult {
     let side = |key: &str| args.args[key].as_u64().unwrap_or(60).clamp(2, 2000) as u32;
     let (width, height) = (side("width"), side("height"));
     let format = args.str("format").unwrap_or("rgb").to_owned();
+    let size = |key: &str| args.args[key].as_u64().map(|v| v.clamp(1, 200) as u32);
+    let cell = size("cell_width").zip(size("cell_height"));
     // Decoding is work for a thread that may take its time.
-    let work = move || crate::picture::render(&data, width, height, &format);
+    let work = move || crate::picture::render(&data, width, height, &format, cell);
     let picture = tokio::task::spawn_blocking(work).await;
     picture.map_err(|_| OpError::new("internal", "the image decoder panicked"))?
 }

@@ -65,13 +65,16 @@ pub struct Picture {
     /// The number Kitty knows it by.
     pub kitty: u32 = 0
     pub sixel: str = ""
+    /// The number of a picture that Konsole places, and the cell size it was made for.
+    pub placed: u32 = 0
+    pub cell: Size = Size { w: 1, h: 1 }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Size { pub w: u64, pub h: u64 }
 
 /// How many lines of text a picture takes.
-priv fn Picture.lines(p: Picture) -> u64 { if p.kitty > 0 || !p.sixel.is_empty() { p.height } else { (p.height + 1) / 2 } }
+priv fn Picture.lines(p: Picture) -> u64 { if p.kitty > 0 || p.placed > 0 || !p.sixel.is_empty() { p.height } else { (p.height + 1) / 2 } }
 
 /// A verification that is under way.
 pub struct Verifying { pub flow: str, pub state: str, pub who: str, pub emoji: str }
@@ -137,6 +140,12 @@ pub struct Chat {
     pub pictures: Map<str, Picture>
     pub images: bool = true
     pub graphics: Graphics = .Blocks
+    /// Inside tmux and the like, which vena keeps to whatever the terminal says.
+    pub muxed: bool = false
+    /// Where the frame that was last drawn has room for Konsole's pictures.
+    pub places: Vec<Place> = []
+    /// Their numbers, kept so that a picture that is sent again takes the place of the old one.
+    pub numbers: Map<str, u32>
     /// The size of a character in pixels, once the terminal has told.
     pub cell: Size = Size { w: 8, h: 16 }
     /// The message whose picture fills the pane. Empty shows the conversation.
@@ -181,7 +190,7 @@ pub struct Chat {
 }
 
 pub fn Chat.new(now: Now, lang: Lang = .En) -> Chat {
-    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), picker: Picker {}, now, lang }
+    let c = Chat { input: tui.TextInputState.single_line(), pictures: Map.new(), numbers: Map.new(), picker: Picker {}, now, lang }
     c.say(w("Syncing. The first time this can take a few minutes.", "Wird synchronisiert. Beim ersten Mal kann das einige Minuten dauern."))
     c.ask("status", "", "{}")
     c.ask("verify_list", "", "{}")
@@ -512,12 +521,14 @@ priv fn Chat.ask_picture(mut c: Chat, key: str, event: str, cols: u64, lines: u6
     c.pictures.insert(key.clone(), Picture { width: 0, height: 0 })
     let big = key != event
     let form = match c.graphics {
-        .Kitty => "png",
+        .Kitty | .Konsole => "png",
         .Sixel => if big { "sixel" } else { "rgb" },
         .Blocks => "rgb",
     }
     let (w, h) = if form == "rgb" { (cols, lines * 2) } else { (cols * c.cell.w, lines * c.cell.h) }
-    c.ask("preview", key, room_args(c.open, ",\"event\":${quote(event)},\"format\":\"$form\",\"width\":$w,\"height\":$h"))
+    // Konsole stretches a picture over its cells, so it gets one that fills whole cells exactly.
+    let cells = if c.graphics == .Konsole { ",\"cell_width\":${c.cell.w},\"cell_height\":${c.cell.h}" } else { "" }
+    c.ask("preview", key, room_args(c.open, ",\"event\":${quote(event)},\"format\":\"$form\",\"width\":$w,\"height\":$h$cells"))
 }
 
 priv fn Chat.receive_picture(mut c: Chat, key: str, data: std.json.Cursor) {
@@ -526,11 +537,18 @@ priv fn Chat.receive_picture(mut c: Chat, key: str, data: std.json.Cursor) {
         c.pictures.insert(key.clone(), picture(data))
         return
     }
+    // The cells a picture was made for are in the answer, when it was asked for with them.
+    let made = Size { w: number_at(data, "cell_width"), h: number_at(data, "cell_height") }
+    let cell = if made.w > 0 && made.h > 0 { made } else { c.cell }
     // Rounded up to whole cells.
-    let width = std.num.clamp((number_at(data, "width") + c.cell.w - 1) / c.cell.w, 1, MAX_CELLS)
-    let height = std.num.clamp((number_at(data, "height") + c.cell.h - 1) / c.cell.h, 1, MAX_CELLS)
+    let width = std.num.clamp((number_at(data, "width") + cell.w - 1) / cell.w, 1, MAX_CELLS)
+    let height = std.num.clamp((number_at(data, "height") + cell.h - 1) / cell.h, 1, MAX_CELLS)
     let content = text_at(data, "pixels")
-    if form == "png" {
+    if form == "png" && c.graphics == .Konsole {
+        let id = c.number(key)
+        c.direct.push(konsole_send(id, content))
+        c.pictures.insert(key.clone(), Picture { width, height, placed: id, cell })
+    } else if form == "png" {
         c.sent_pictures += 1
         c.direct.push(kitty_send(c.sent_pictures, width, height, content))
         c.pictures.insert(key.clone(), Picture { width, height, kitty: c.sent_pictures })
@@ -538,6 +556,35 @@ priv fn Chat.receive_picture(mut c: Chat, key: str, data: std.json.Cursor) {
         c.pictures.insert(key.clone(), Picture { width, height, sixel: content })
         c.sixel_due = true
     }
+}
+
+/// The number Konsole knows a picture by.
+priv fn Chat.number(mut c: Chat, key: str) -> u32 {
+    let known = try { c.numbers.get(key)? } catch { std.NotFound { .. } => 0u32 }
+    if known > 0 { return known }
+    c.sent_pictures += 1
+    c.numbers.insert(key.clone(), c.sent_pictures)
+    c.sent_pictures
+}
+
+/// What the terminal says about itself can change how pictures are drawn; then they are asked for
+/// anew.
+pub fn Chat.heard(mut c: Chat, kind: terminal.Kind, major: u16, minor: u16) {
+    if c.muxed { return }
+    let graphics = graphics_heard(c.graphics, kind, major, minor)
+    if graphics == c.graphics { return }
+    c.graphics = graphics
+    c.pictures = Map.new()
+    c.view = ""
+}
+
+/// Takes the size of a character from the size of the terminal, where that says it.
+pub fn Chat.measure(mut c: Chat, cols: u64, rows: u64, width: u64, height: u64) {
+    if cols == 0 || rows == 0 || width < cols || height < rows { return }
+    let cell = Size { w: width / cols, h: height / rows }
+    // Konsole keeps a picture at its size in pixels, so it needs new ones for a new font size.
+    if c.graphics == .Konsole && cell != c.cell { c.pictures = Map.new() }
+    c.cell = cell
 }
 
 /// The large picture on screen, written where the empty pane has been drawn.
@@ -1016,7 +1063,7 @@ pub fn Chat.on_key(mut c: Chat, ev: terminal.Event, rx: [u8]) -> tui.Action {
         return .None
     }
     if ev is terminal.Event.Resize { cols, rows, width, height, .. } {
-        if cols > 0 && rows > 0 && width >= cols && height >= rows { c.cell = Size { w: (width / cols).to_u64(), h: (height / rows).to_u64() } }
+        c.measure(cols.to_u64(), rows.to_u64(), width.to_u64(), height.to_u64())
         // A picture made for the old size would lie across the new layout.
         c.view = ""
         return .Redraw
@@ -1156,6 +1203,7 @@ pub fn window_start(total: u64, height: u64, scroll: u64) -> u64 {
 }
 
 pub fn draw(mut c: Chat, mut v: tui.View<Msg>) {
+    c.places = []
     let th = v.theme()
     let height = v.height()
     let total = v.width()
@@ -1246,7 +1294,7 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
         c.pane_size = Size { w: inner, h: space }
         c.pane_at = Size { w: left + 1, h: 1 }
         if c.picker.open { draw_picker(c, mut v, th, inner, space)
-        } else if !c.view.is_empty() { draw_view(c, mut v, th, space)
+        } else if !c.view.is_empty() { draw_view(mut c, mut v, th, space)
         } else if !c.panel.is_empty() {
             c.panel_top = std.num.min(c.panel_top, c.panel.len() - std.num.min(c.panel.len(), space))
             for i in c.panel_top..std.num.min(c.panel.len(), c.panel_top + space) { v_text(mut v, ui.tokens.fit(c.panel[i], inner, .Right), th.text) }
@@ -1265,13 +1313,17 @@ priv fn draw_chat(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, width: u16, 
     }
 }
 
-/// The large picture. For Sixel the pane is painted in another color and left empty: the picture
-/// goes on top of it, and closing it repaints every cell, which takes the picture away.
-priv fn draw_view(c: Chat, mut v: tui.View<Msg>, th: tui.Theme, space: u64) {
+/// The large picture. For Konsole it is placed over the empty pane. For Sixel the pane is painted in
+/// another color and left empty: the picture goes on top of it, and closing it repaints every cell,
+/// which takes the picture away.
+priv fn draw_view(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, space: u64) {
+    if c.pictures.get_view(large(c.view)) is .Some(p) {
+        if p.placed > 0 { c.places.push(Place { id: p.placed, x: c.pane_at.w, y: c.pane_at.h, cols: std.num.min(p.width, c.pane_size.w), rows: std.num.min(p.height, space), skip: 0, cell: p.cell }) }
+    }
     v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), background: th.sunken, clip: true }) { mut v =>
         if c.pictures.get_view(large(c.view)) is .Some(p) {
             if p.width == 0 { v_text(mut v, w("Loading", "Lädt").of(c.lang), th.quiet) }
-            if p.sixel.is_empty() {
+            if p.sixel.is_empty() && p.placed == 0 {
                 for i in 0..std.num.min(p.lines(), space) { draw_line(mut v, p, i) }
             }
         }
@@ -1306,6 +1358,7 @@ priv fn draw_messages(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u
     let first = window_start(all.len(), space, c.scroll)
     let last = std.num.min(all.len(), first + space)
     c.load_pictures(all, first, last, inner)
+    c.place_pictures(all, first, last, inner)
     v.col(tui.Box { width: .Fill, height: .Fixed(space.to_u16()), clip: true }) { mut v =>
         for i in first..last {
             let row = all[i]
@@ -1327,6 +1380,21 @@ priv fn draw_messages(mut c: Chat, mut v: tui.View<Msg>, th: tui.Theme, inner: u
     }
 }
 
+/// Notes where Konsole's pictures belong: one place for the lines of each that are in the window.
+priv fn Chat.place_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, inner: u64) {
+    for i in first..last {
+        let row = all[i]
+        if row.look != .Image || (i > first && row.line > 0) { continue }
+        if c.pictures.get_view(row.event) is .Some(p) {
+            if p.placed == 0 { continue }
+            // Beside the two cells the text is indented by, and within the pane.
+            let cols = std.num.min(p.width, inner - std.num.min(inner, 2))
+            let rows = std.num.min(p.height - std.num.min(p.height, row.line), last - i)
+            if cols > 0 && rows > 0 { c.places.push(Place { id: p.placed, x: c.pane_at.w + 2, y: c.pane_at.h + (i - first), cols, rows, skip: row.line, cell: p.cell }) }
+        }
+    }
+}
+
 /// Asks for the pictures in view, once each.
 priv fn Chat.load_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, inner: u64) {
     if !c.images { return }
@@ -1343,6 +1411,8 @@ priv fn Chat.load_pictures(mut c: Chat, all: Vec<Row>, first: u64, last: u64, in
 
 /// One line of a picture. In blocks each cell shows two pixels, the upper as ink and the lower as ground.
 priv fn draw_line(mut v: tui.View<Msg>, p: Picture, line: u64) {
+    // Konsole's pictures lie over empty cells.
+    if p.placed > 0 { return }
     if p.kitty > 0 {
         let ink = tui.Color.rgb((p.kitty >> 16 & 255).to_u8(), (p.kitty >> 8 & 255).to_u8(), (p.kitty & 255).to_u8())
         v.text("  ${kitty_row(line, p.width)}", tui.TextOptions { foreground: ink, height: .Fixed(1) })
@@ -1518,11 +1588,21 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
     let chosen = text_at(options, "lang")
     let lang = if chosen.is_empty() { session_lang() } else { lang_of(chosen) }
     let desk = Desk.new([a.name.clone() for a in accounts], now(), lang)
+    let graphics = graphics_of(caps, signs_from_env())
     for c in mut desk.chats {
         c.images = !flag_at(options, "no_images")
-        c.graphics = graphics_of(caps)
+        c.graphics = graphics
+        c.muxed = caps.mux != .None
         c.notify = !flag_at(options, "no_notify")
         follow("{}", Policy { account: c.account.clone() })
+    }
+    // The interface is told the size only when it changes. Kitty's pictures keep the size assumed
+    // until then, as they always have. Windows has no such question to ask.
+    if graphics != .Kitty && std.os.target_os() < 2 {
+        try {
+            let size = std.os.term_winsize(1)?
+            for c in mut desk.chats { c.measure(size.cols.to_u64(), size.rows.to_u64(), size.x_pixels.to_u64(), size.y_pixels.to_u64()) }
+        } catch { std.os.Errno { .. } => {} }
     }
     let status: i32 = 0
     desk.flush(caps)
@@ -1533,7 +1613,7 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
             { mut d, mut v =>
                 draw(mut d.chats[d.at], mut v)
                 d.flush(caps)
-                if d.chats[d.at].sixel_due {
+                if d.wants_painted() {
                     // Comes back once this frame is on screen.
                     d.chats[d.at].sixel_due = false
                     let _ = inbox.try_send(.Painted)
@@ -1543,16 +1623,18 @@ pub fn run_tui(accounts: Vec<Account>, argv: Vec<str>) -> u8 needs {
             { mut d, move msg =>
                 let time = now()
                 for c in mut d.chats { c.now = time }
+                // Nothing changes on screen with this one, so another frame would be for nothing.
+                let painted = msg is .Painted
                 match move msg {
                     .Bridge(json) => d.on_event_json(json),
                     .Open(at) => d.chats[d.at].open_room(at),
-                    .Painted => d.chats[d.at].on_painted(),
+                    .Painted => d.on_painted(),
                     .Choose(at) => d.chats[d.at].take_choice(at),
                     .Take(at) => d.chats[d.at].take_listed(at),
                     .Pick(event) => d.chats[d.at].pick_message(event),
                 }
                 d.flush(caps)
-                tui.Action.Redraw
+                if painted { tui.Action.None } else { tui.Action.Redraw }
             },
             { mut d, ev, rx =>
                 let action = d.on_key(ev, rx)

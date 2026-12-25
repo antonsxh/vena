@@ -5,6 +5,8 @@ namespace vena
 pub struct Desk {
     pub chats: Vec<Chat>
     pub at: u64 = 0
+    /// The pictures Konsole has on screen. There is one screen for all accounts.
+    pub on_screen: Vec<u32> = []
 }
 
 /// Pictures are numbered from here on for each account, because they all go to one terminal.
@@ -44,16 +46,46 @@ pub fn Desk.go_to(mut d: Desk, at: u64) {
     d.sum_up()
 }
 
+/// Whether something is left to write once the frame just drawn is on screen.
+pub fn Desk.wants_painted(mut d: Desk) -> bool {
+    let c = d.chats[d.at]
+    c.sixel_due || !c.places.is_empty() || !d.on_screen.is_empty()
+}
+
+/// The frame is on screen: the pictures that lie over it follow.
+pub fn Desk.on_painted(mut d: Desk) {
+    d.chats[d.at].on_painted()
+    let places = d.chats[d.at].places
+    let bytes = konsole_frame(d.on_screen, places)
+    d.on_screen = [p.id for p in places]
+    d.chats[d.at].direct.push(bytes)
+}
+
 pub fn Desk.on_key(mut d: Desk, ev: terminal.Event, rx: [u8]) -> tui.Action {
     if ev is terminal.Event.Focus { gained } {
         for c in mut d.chats { c.focused = gained }
         return .None
+    }
+    if ev is terminal.Event.TermVersion { kind, major, minor, .. } {
+        for c in mut d.chats { c.heard(kind, major, minor) }
+        return .Redraw
+    }
+    if ev is terminal.Event.Resize { .. } {
+        // The other accounts are on the same terminal.
+        for i in 0..d.chats.len() {
+            if i != d.at { let _ = d.chats[i].on_key(ev, rx) }
+        }
     }
     if d.chats.len() > 1 && tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) {
         d.go_to((d.at + 1) % d.chats.len())
         return .Redraw
     }
     let action = d.chats[d.at].on_key(ev, rx)
+    if action is .Quit {
+        // While vena's screen is still up, so that no picture stays behind on it.
+        d.chats[d.at].direct.push(konsole_frame(d.on_screen, []))
+        d.on_screen = []
+    }
     let wanted = std.mem.take(mut d.chats[d.at].wanted_account)
     if !wanted.is_empty() { d.find(wanted) }
     d.sum_up()

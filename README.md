@@ -151,7 +151,7 @@ Up and Down choose a room, and Enter with nothing typed opens it. Tab picks a me
 
 - **Spaces:** Shift-Tab goes through them. `/space` looks inside one: rooms you have not joined are there too, Enter joins or opens them, and spaces inside spaces open the same way.
 - **Threads and pins:** `/threads` and `/pins` list them. Esc always goes one step back.
-- **Pictures** appear in the conversation: in full resolution in Kitty and Ghostty, as colored blocks in any other terminal with true color. `v` opens one large, and in terminals with Sixel (foot, WezTerm, iTerm2, Konsole, Windows Terminal) that is in full resolution too. `--no-images` leaves them out.
+- **Pictures** appear in the conversation, and `v` opens one large. In Konsole (22.04 or newer, tried with 25.04) and Ghostty they are in full resolution, in other terminals with true color as colored blocks. Konsole is known by `KONSOLE_VERSION`, and over SSH by what it answers when asked who it is. Foot, WezTerm, iTerm2 and Windows Terminal (1.22 or newer) get the large view in full resolution through Sixel; that has not been tried in them. Kitty draws in full resolution only with `TERM_PROGRAM=kitty` set, as it does not set it itself. Inside tmux, screen and zellij pictures are blocks. `--no-images` leaves them out.
 - **Stickers and custom emoji:** stickers are shown as pictures. `/sticker` lists those you can send, and Ctrl-G puts a custom emoji into your text or reaction; type to search in either.
 - **Polls:** `/poll Lunch? | Soup | Salad` asks, and digits vote.
 - **Notifications** follow your account's push rules and go to the terminal, which passes them to the desktop if it can and rings its bell if not. `--no-notify` turns them off.
