@@ -1,7 +1,7 @@
 /// `vena`: Matrix for agents and the people who run them.
 namespace vena
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// What the words before and around an operation ask for.
 pub struct Globals {

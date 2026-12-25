@@ -28,7 +28,7 @@ One program, four ways in:
   <img src="assets/tui.svg" alt="The vena TUI: rooms on the left, an encrypted conversation on the right" width="860">
 </p>
 
-This page describes the current state of `main`. Release 0.1.0 does not have `vena serve`, several accounts, stickers, German and the rules for unverified devices yet.
+New in 0.2.0 are [HTTP access](docs/http.md), [several accounts](docs/accounts.md), [stickers and custom emoji](docs/packs.md) and a German terminal interface. If you are upgrading from 0.1.0, check the [new rules for unverified devices](docs/trust.md) before sending encrypted messages.
 
 An agent that reports, asks and waits for the answer fits in two lines:
 
